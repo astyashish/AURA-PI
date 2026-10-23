@@ -127,11 +127,34 @@ if [ -n "$BT_SINK" ]; then
 
   # Also set as default source (microphone) if it has one
   BT_SOURCE=$(pactl list sources short 2>/dev/null | \
-    grep -i "bluez\|bluetooth\|hsp\|hfp" | \
+    grep -i "bluez\|bluetooth\|hsp\|hfp\|headset\|handsfree" | \
+    grep -v monitor | \
     head -1 | awk '{print $2}')
   if [ -n "$BT_SOURCE" ]; then
     pactl set-default-source "$BT_SOURCE"
+    export PULSE_SOURCE="$BT_SOURCE"
     echo "  ✓ Default microphone → $BT_SOURCE"
+  else
+    echo "  ⚠ No BT microphone source found yet."
+    echo "  Attempting to switch BT card to HFP profile for mic access..."
+    BT_CARD=$(pactl list cards short 2>/dev/null | grep -i bluez | head -1 | awk '{print $2}')
+    if [ -n "$BT_CARD" ]; then
+      for PROFILE in headset-head-unit headset_head_unit hsp_hs hsp; do
+        if pactl set-card-profile "$BT_CARD" "$PROFILE" 2>/dev/null; then
+          echo "  ✓ BT profile switched to $PROFILE (enables mic)"
+          sleep 2
+          BT_SOURCE=$(pactl list sources short 2>/dev/null | \
+            grep -i "bluez\|hsp\|hfp\|headset" | grep -v monitor | \
+            head -1 | awk '{print $2}')
+          if [ -n "$BT_SOURCE" ]; then
+            pactl set-default-source "$BT_SOURCE"
+            export PULSE_SOURCE="$BT_SOURCE"
+            echo "  ✓ Default microphone → $BT_SOURCE"
+          fi
+          break
+        fi
+      done
+    fi
   fi
 else
   echo "  ⚠ No Bluetooth audio sink found yet."
@@ -148,6 +171,7 @@ echo "  BT MAC saved to .bt_device_mac for auto-reconnect"
 echo ""
 echo "Creating Bluetooth auto-reconnect service..."
 
+# Note: Use double-quoted heredoc so $MAC and $USER expand correctly
 sudo tee /etc/systemd/system/bt-autoconnect.service > /dev/null << SERVICE_EOF
 [Unit]
 Description=Bluetooth Auto-Connect for AURA-PI
@@ -157,8 +181,8 @@ Requires=bluetooth.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/bash -c 'sleep 5 && bluetoothctl connect $MAC'
-User=$USER
+ExecStart=/bin/bash -c 'sleep 5 && bluetoothctl connect ${MAC}'
+User=${USER}
 
 [Install]
 WantedBy=multi-user.target

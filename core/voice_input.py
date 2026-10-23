@@ -5,10 +5,13 @@ Engines (priority order):
   2. faster-whisper tiny (multilingual, conversational turns)
 
 Audio device handling:
-  - Tries PulseAudio → ALSA → any available input device
+  - Tries PulseAudio BT source → PyAudio BT device → ALSA → system default
+  - Sets PULSE_SOURCE env var so PyAudio streams from BT mic automatically
+  - Auto-switches BT profile to HFP/HSP for microphone access
+  - Falls back to 8000 Hz for HFP mics (Bluetooth spec limitation)
   - Never crashes on missing mic — gracefully disables
-  - Auto-detects Bluetooth headset microphone
   - Suppresses all ALSA spam to stderr
+  - BT hot-plug monitor: auto-reinits when earbuds connect/disconnect
 """
 
 import os
@@ -16,6 +19,7 @@ import sys
 import json
 import time
 import threading
+import subprocess
 from pathlib import Path
 from contextlib import contextmanager
 
@@ -43,7 +47,123 @@ def _suppress_c_stderr():
         yield
 
 
-# ── Device probe helpers ─────────────────────────────────────────────────────
+# ── Bluetooth source / profile helpers ───────────────────────────────────────
+
+def _find_bt_source() -> str | None:
+    """
+    Return the PulseAudio/PipeWire *source* (input) name for any connected
+    Bluetooth device. Prefers HFP/HSP (has mic) over A2DP (output only).
+    """
+    try:
+        r = subprocess.run(
+            ["pactl", "list", "sources", "short"],
+            capture_output=True, text=True, timeout=5
+        )
+        lines = r.stdout.splitlines()
+        # Prefer HFP/HSP source (has microphone)
+        for kw in ["hfp", "hsp", "headset", "handsfree"]:
+            for line in lines:
+                if kw in line.lower() and "monitor" not in line.lower():
+                    parts = line.split("\t")
+                    if len(parts) >= 2:
+                        return parts[1].strip()
+        # Fall back to any bluez/bluetooth source
+        for kw in ["bluez", "bluetooth"]:
+            for line in lines:
+                if kw in line.lower() and "monitor" not in line.lower():
+                    parts = line.split("\t")
+                    if len(parts) >= 2:
+                        return parts[1].strip()
+    except Exception:
+        pass
+    return None
+
+
+def _find_bt_card() -> str | None:
+    """Return the bluez PulseAudio card name (e.g. bluez_card.AA_BB_CC_DD_EE_FF)."""
+    try:
+        r = subprocess.run(
+            ["pactl", "list", "cards", "short"],
+            capture_output=True, text=True, timeout=5
+        )
+        for line in r.stdout.splitlines():
+            if "bluez" in line.lower():
+                parts = line.split("\t")
+                if len(parts) >= 2:
+                    return parts[1].strip()
+    except Exception:
+        pass
+    return None
+
+
+def _switch_bt_to_hfp(card: str) -> bool:
+    """
+    Switch BT card to HFP (headset-head-unit) profile so the mic is accessible.
+    HFP gives bidirectional audio (speaker + mic) at 8 kHz / 16 kHz (mSBC).
+    Returns True on success.
+    """
+    profiles = [
+        "headset-head-unit",          # HFP (PipeWire naming)
+        "headset_head_unit",
+        "hfp_hf_headset_head_unit",
+        "headset-head-unit-cvsd",
+        "hsp_hs",
+        "hsp",
+    ]
+    for profile in profiles:
+        try:
+            r = subprocess.run(
+                ["pactl", "set-card-profile", card, profile],
+                capture_output=True, text=True, timeout=5
+            )
+            if r.returncode == 0:
+                print(f"[Voice] BT profile switched → {profile}")
+                time.sleep(1.0)   # give PipeWire time to expose the new source
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _set_default_source(source: str) -> bool:
+    """Set PulseAudio/PipeWire default input source."""
+    try:
+        subprocess.run(
+            ["pactl", "set-default-source", source],
+            timeout=3, check=True, capture_output=True
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _probe_bt_sample_rate(source: str) -> int:
+    """
+    Return the sample rate advertised by the BT source.
+    HFP = 8000 or 16000; A2DP = 44100/48000 (no mic).
+    """
+    try:
+        r = subprocess.run(
+            ["pactl", "list", "sources"],
+            capture_output=True, text=True, timeout=5
+        )
+        in_source = False
+        for line in r.stdout.splitlines():
+            if source in line:
+                in_source = True
+            if in_source and "Sample Specification" in line:
+                for part in line.split():
+                    if part.endswith("Hz"):
+                        try:
+                            return int(part[:-2])
+                        except ValueError:
+                            pass
+    except Exception:
+        pass
+    return 16000
+
+
+# ── Device probe helpers ──────────────────────────────────────────────────────
 
 def _list_input_devices(pa):
     """Return list of (index, name, sample_rate) for all input devices."""
@@ -70,97 +190,133 @@ def _list_input_devices(pa):
 
 def _pick_best_input_device(pa):
     """
-    Return (device_index_or_None, chosen_name).
-    Prefers Bluetooth → USB mic → system default.
-    Returns (None, 'default') to let PyAudio use the system default.
+    Return (device_index_or_None, chosen_name, sample_rate).
+    Prefers Bluetooth HFP mic → USB mic → system default.
+    Returns (None, 'default', 16000) to let PyAudio use the system default.
     """
     bt_kw  = ["bluetooth", "bluez", "a2dp", "hsp", "hfp", "headset",
-               "earbuds", "airpod", "headphones"]
+               "earbuds", "airpod", "headphones", "handsfree"]
     usb_kw = ["usb", "webcam", "c920", "c925", "c922", "logitech", "jabra",
                "rode", "blue", "snowball"]
 
     devs = _list_input_devices(pa)
     if not devs:
-        return None, "none"
+        return None, "none", 16000
 
     bt_dev  = next((d for d in devs if any(k in d["name"].lower() for k in bt_kw)), None)
     usb_dev = next((d for d in devs if any(k in d["name"].lower() for k in usb_kw)), None)
 
-    # Try system default first as it's usually correct
     try:
         default_info = pa.get_default_input_device_info()
         default_idx  = int(default_info["index"])
         default_name = str(default_info.get("name", "default"))
+        default_rate = int(default_info.get("defaultSampleRate", 16000))
     except Exception:
         default_idx  = None
         default_name = "none"
+        default_rate = 16000
 
     chosen = bt_dev or usb_dev
     if chosen:
-        return chosen["index"], chosen["name"]
+        return chosen["index"], chosen["name"], chosen["sample_rate"]
     if default_idx is not None:
-        return default_idx, default_name
+        return default_idx, default_name, default_rate
     if devs:
-        return devs[0]["index"], devs[0]["name"]
-    return None, "none"
+        return devs[0]["index"], devs[0]["name"], devs[0]["sample_rate"]
+    return None, "none", 16000
 
 
 def _can_open_stream(pa, device_index, sample_rate=16000):
     """Return True if we can actually open a recording stream on this device."""
+    try:
+        import pyaudio
+    except Exception:
+        return False
+
     kwargs = dict(
-        format=0x00000008,  # paInt16 = 8
+        format=pyaudio.paInt16,
         channels=1,
         rate=sample_rate,
         input=True,
         frames_per_buffer=4096,
     )
-    try:
-        # Import paInt16 properly
-        import pyaudio
-        kwargs["format"] = pyaudio.paInt16
-    except Exception:
-        return False
-
     if device_index is not None:
         kwargs["input_device_index"] = device_index
-    try:
-        stream = pa.open(**kwargs)
-        stream.close()
-        return True
-    except Exception:
-        # Try without specific device (system default)
-        if device_index is not None:
-            kwargs.pop("input_device_index", None)
-            try:
-                stream = pa.open(**kwargs)
-                stream.close()
-                return True
-            except Exception:
-                pass
+
+    for attempt_kwargs in [kwargs,
+                            {k: v for k, v in kwargs.items() if k != "input_device_index"}]:
+        try:
+            stream = pa.open(**attempt_kwargs)
+            stream.close()
+            return True
+        except Exception:
+            continue
     return False
 
 
 _PROBE_CODE = r'''
-import json, sys, os
+import json, sys, os, time
 sys.path.insert(0, os.getcwd())
-from core.voice_input import _pick_best_input_device, _can_open_stream, _list_input_devices, _suppress_c_stderr
+from core.voice_input import (
+    _pick_best_input_device, _can_open_stream, _list_input_devices,
+    _suppress_c_stderr, _find_bt_source, _switch_bt_to_hfp, _find_bt_card,
+    _set_default_source, _probe_bt_sample_rate
+)
 import pyaudio
-rate = int(sys.argv[1])
+
+# Step 1: Try to activate BT HFP profile so the mic is available
+bt_source = _find_bt_source()
+if not bt_source:
+    card = _find_bt_card()
+    if card:
+        _switch_bt_to_hfp(card)
+        time.sleep(1.5)
+        bt_source = _find_bt_source()
+
+# Step 2: If BT source found, set it as default and probe via PyAudio
+if bt_source:
+    _set_default_source(bt_source)
+    sr = _probe_bt_sample_rate(bt_source)
+    os.environ["PULSE_SOURCE"] = bt_source
+    with _suppress_c_stderr():
+        pa = pyaudio.PyAudio()
+    try:
+        idx, name, _ = _pick_best_input_device(pa)
+        for rate in sorted({sr, 16000, 8000}, reverse=True):
+            if _can_open_stream(pa, idx, rate):
+                print(json.dumps({"ok": True, "index": -1 if idx is None else idx,
+                                  "name": name, "rate": rate, "bt_source": bt_source}))
+                raise SystemExit(0)
+    finally:
+        try:
+            pa.terminate()
+        except Exception:
+            pass
+
+# Step 3: Standard probe (no BT or BT probe failed)
+req_rate = int(sys.argv[1]) if len(sys.argv) > 1 else 16000
 with _suppress_c_stderr():
     pa = pyaudio.PyAudio()
 try:
-    idx, name = _pick_best_input_device(pa)
-    if _can_open_stream(pa, idx, rate):
-        print(json.dumps({"ok": True, "index": -1 if idx is None else idx, "name": name}))
-    else:
-        for d in _list_input_devices(pa):
-            if _can_open_stream(pa, d["index"], rate):
-                print(json.dumps({"ok": True, "index": d["index"], "name": d["name"]}))
-                break
-        else:
-            print(json.dumps({"ok": False, "index": -1, "name": "none"}))
+    idx, name, dev_rate = _pick_best_input_device(pa)
+    for try_rate in sorted({req_rate, dev_rate, 16000, 8000}, reverse=True):
+        if _can_open_stream(pa, idx, try_rate):
+            print(json.dumps({"ok": True, "index": -1 if idx is None else idx,
+                              "name": name, "rate": try_rate, "bt_source": None}))
+            raise SystemExit(0)
+    for d in _list_input_devices(pa):
+        for try_rate in [d["sample_rate"], 16000, 8000]:
+            if _can_open_stream(pa, d["index"], try_rate):
+                print(json.dumps({"ok": True, "index": d["index"],
+                                  "name": d["name"], "rate": try_rate, "bt_source": None}))
+                raise SystemExit(0)
+    print(json.dumps({"ok": False, "index": -1, "name": "none",
+                      "rate": req_rate, "bt_source": None}))
 finally:
-    pa.terminate()
+    try:
+        pa.terminate()
+    except Exception:
+        pass
 '''
 
 
@@ -183,27 +339,95 @@ def _probe_audio_subprocess(sample_rate):
 
 # ── Main class ───────────────────────────────────────────────────────────────
 
+# ── BT hot-plug monitor ───────────────────────────────────────────────────────
+
+class _BTMonitor:
+    """Background thread that watches for BT source appearing/disappearing."""
+    def __init__(self, on_change):
+        self._on_change  = on_change
+        self._last_source = None
+        self._running     = False
+        self._thread      = None
+
+    def start(self):
+        self._running = True
+        self._thread  = threading.Thread(
+            target=self._loop, daemon=True, name="bt-monitor"
+        )
+        self._thread.start()
+
+    def stop(self):
+        self._running = False
+
+    def _loop(self):
+        while self._running:
+            try:
+                source = _find_bt_source()
+                if source != self._last_source:
+                    self._last_source = source
+                    if source:
+                        print(f"[Voice] BT mic connected: {source}")
+                    else:
+                        print("[Voice] BT mic disconnected")
+                    try:
+                        self._on_change(source)
+                    except Exception as e:
+                        print(f"[Voice] BT monitor callback error: {e}")
+            except Exception:
+                pass
+            time.sleep(5)
+
+
+# ── Main class ────────────────────────────────────────────────────────────────
+
 class VoiceInput:
     def __init__(
         self,
         model_path="models/vosk-model-small-en-us-0.15",
         sample_rate=16000,
     ):
-        self.model_path   = model_path
-        self.sample_rate  = sample_rate
-        self.enabled      = False          # Vosk ready
-        self.whisper_enabled = False       # Whisper ready
+        self.model_path      = model_path
+        self.sample_rate     = sample_rate   # may be overridden by BT probe
+        self.enabled         = False         # Vosk ready
+        self.whisper_enabled = False         # Whisper ready
         self.last_language   = "en"
 
-        self._vosk   = None
-        self._model  = None
-        self._pa_lib = None                # pyaudio module
-        self._dev_idx = None               # chosen input device index
-        self._dev_name = "none"
+        self._vosk          = None
+        self._model         = None
+        self._pa_lib        = None           # pyaudio module
+        self._dev_idx       = None           # chosen input device index
+        self._dev_name      = "none"
+        self._bt_source     = None           # PulseAudio BT source name
         self._whisper_model = None
 
         self._setup_vosk()
         self._setup_whisper()
+
+        # BT hot-plug monitor
+        self._bt_monitor = _BTMonitor(self._on_bt_change)
+        self._bt_monitor.start()
+
+    # ── BT hot-plug ──────────────────────────────────────────────────────────
+
+    def _on_bt_change(self, new_source: str | None):
+        """Called by _BTMonitor when BT source appears or disappears."""
+        if new_source and not self.enabled:
+            print("[Voice] BT mic appeared — reinitialising voice input...")
+            self._setup_vosk()
+        elif new_source and self.enabled:
+            probe = _probe_audio_subprocess(self.sample_rate)
+            if probe and probe.get("ok"):
+                idx = probe.get("index")
+                self._dev_idx   = None if idx in (None, -1) else int(idx)
+                self._dev_name  = probe.get("name", "default")
+                self._bt_source = probe.get("bt_source")
+                rate            = probe.get("rate", 16000)
+                if rate and rate != self.sample_rate:
+                    self.sample_rate = rate
+                    print(f"[Voice] Sample rate updated → {rate} Hz")
+                if self._bt_source:
+                    _set_default_source(self._bt_source)
+                    os.environ["PULSE_SOURCE"] = self._bt_source
 
     # ── Setup ────────────────────────────────────────────────────────────────
 
@@ -217,6 +441,14 @@ class VoiceInput:
             print("[Voice] Fix: sudo apt-get install portaudio19-dev && pip install pyaudio")
             return
 
+        # ── Step 1: Ensure BT card is on HFP (mic-capable) profile ──────────
+        card = _find_bt_card()
+        if card:
+            bt_source_before = _find_bt_source()
+            if not bt_source_before:
+                print(f"[Voice] BT card found: {card}  — switching to HFP for mic access...")
+                _switch_bt_to_hfp(card)
+
         # Probe audio devices in a SUBPROCESS: PortAudio can segfault on some
         # Pi setups, and a crash there must not take down the whole app.
         probe = _probe_audio_subprocess(self.sample_rate)
@@ -228,13 +460,27 @@ class VoiceInput:
         if probe.get("index", -1) == -1 and not probe.get("ok"):
             print("[Voice] No working microphone found.")
             print("[Voice] → Connect a USB mic or pair Bluetooth earbuds.")
+            print("[Voice] → Run: bash scripts/setup_bluetooth.sh")
             print("[Voice] → Text commands via web UI still work.")
             return
         dev_idx = probe.get("index")
-        self._dev_idx  = None if dev_idx in (None, -1) else int(dev_idx)
-        self._dev_name = probe.get("name", "default")
+        self._dev_idx   = None if dev_idx in (None, -1) else int(dev_idx)
+        self._dev_name  = probe.get("name", "default")
+        self._bt_source = probe.get("bt_source")
 
-        # Load Vosk model
+        # Update sample rate to whatever the BT mic actually supports
+        probed_rate = probe.get("rate", self.sample_rate)
+        if probed_rate and probed_rate != self.sample_rate:
+            print(f"[Voice] BT mic sample rate: {probed_rate} Hz (adjusted from {self.sample_rate})")
+            self.sample_rate = probed_rate
+
+        # Set PULSE_SOURCE so PyAudio streams from the BT mic
+        if self._bt_source:
+            _set_default_source(self._bt_source)
+            os.environ["PULSE_SOURCE"] = self._bt_source
+            print(f"[Voice] BT mic source: {self._bt_source}")
+
+        # ── Step 3: Load Vosk model ───────────────────────────────────────────
         try:
             import vosk
             if not Path(self.model_path).exists():
@@ -245,7 +491,8 @@ class VoiceInput:
             self._vosk  = vosk
             self._model = vosk.Model(self.model_path)
             self.enabled = True
-            print(f"[Voice] ✓ Vosk STT ready  |  mic: {self._dev_name} (idx={self._dev_idx})")
+            print(f"[Voice] ✓ Vosk STT ready  |  mic: {self._dev_name} "
+                  f"(idx={self._dev_idx}, {self.sample_rate} Hz)")
         except ImportError:
             print("[Voice] Vosk not installed: pip install vosk")
         except Exception as e:
@@ -265,10 +512,14 @@ class VoiceInput:
 
     def _open_stream(self):
         """
-        Open a PyAudio input stream.
+        Open a PyAudio input stream with BT PULSE_SOURCE env routing.
         Returns (pa_instance, stream) or (None, None).
         Never raises — always returns safely.
         """
+        # Ensure PULSE_SOURCE is set so PyAudio captures from BT mic
+        if self._bt_source:
+            os.environ["PULSE_SOURCE"] = self._bt_source
+
         try:
             with _suppress_c_stderr():
                 pa = self._pa_lib.PyAudio()
@@ -285,9 +536,21 @@ class VoiceInput:
         if self._dev_idx is not None:
             kwargs["input_device_index"] = self._dev_idx
 
-        # Try with chosen device first, then without (system default)
-        for attempt_kwargs in [kwargs, {k: v for k, v in kwargs.items()
-                                         if k != "input_device_index"}]:
+        # Build fallback attempts:
+        # 1. Specified device + current rate
+        # 2. System default + current rate
+        # 3. Specified device + 8kHz (HFP fallback)
+        # 4. System default + 8kHz
+        attempts = [kwargs]
+        if self._dev_idx is not None:
+            attempts.append({k: v for k, v in kwargs.items() if k != "input_device_index"})
+        if self.sample_rate != 8000:
+            fb8 = dict(kwargs); fb8["rate"] = 8000
+            attempts.append(fb8)
+            if self._dev_idx is not None:
+                attempts.append({k: v for k, v in fb8.items() if k != "input_device_index"})
+
+        for attempt_kwargs in attempts:
             try:
                 stream = pa.open(**attempt_kwargs)
                 return pa, stream
@@ -309,6 +572,8 @@ class VoiceInput:
 
         pa, stream = self._open_stream()
         if stream is None:
+            print("[Voice] ⚠ Could not open mic stream — retrying BT profile...")
+            self._on_bt_change(_find_bt_source())
             return ""
 
         rec = self._vosk.KaldiRecognizer(self._model, self.sample_rate)
@@ -433,8 +698,41 @@ class VoiceInput:
         """Return list of available audio input devices (for diagnostics)."""
         if not self._pa_lib:
             return []
-        pa = self._pa_lib.PyAudio()
         try:
-            return _list_input_devices(pa)
-        finally:
-            pa.terminate()
+            with _suppress_c_stderr():
+                pa = self._pa_lib.PyAudio()
+            try:
+                return _list_input_devices(pa)
+            finally:
+                pa.terminate()
+        except Exception:
+            return []
+
+    def list_audio_devices(self):
+        """Alias for list_devices() — backward compatible with diagnose.py."""
+        return self.list_devices()
+
+    def get_bt_status(self) -> dict:
+        """Return current Bluetooth audio status dict (for diagnostics/web UI)."""
+        card   = _find_bt_card()
+        source = _find_bt_source()
+        return {
+            "bt_card":     card,
+            "bt_source":   source,
+            "dev_name":    self._dev_name,
+            "dev_idx":     self._dev_idx,
+            "sample_rate": self.sample_rate,
+            "enabled":     self.enabled,
+        }
+
+    def force_bt_reconnect(self):
+        """
+        Manually trigger BT HFP profile switch and re-probe audio.
+        Call this if mic stops working after BT reconnects.
+        """
+        print("[Voice] Forcing BT reconnect and re-probe...")
+        card = _find_bt_card()
+        if card:
+            _switch_bt_to_hfp(card)
+        self.enabled = False
+        self._setup_vosk()

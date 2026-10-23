@@ -117,12 +117,30 @@ def main():
     check("PulseAudio/PipeWire running", ok,
           out.split("\n")[0] if ok else "run: systemctl --user start pipewire pipewire-pulse")
 
-    # BT sink
+    # BT sink (speaker)
     ok2, out2 = _run(["pactl", "list", "sinks", "short"])
     bt_sink = next((l.split("\t")[1] for l in out2.splitlines()
-                    if any(k in l.lower() for k in ["bluez", "bluetooth", "a2dp"])), None)
-    check("Bluetooth audio sink", bt_sink is not None,
+                    if any(k in l.lower() for k in ["bluez", "bluetooth", "a2dp", "hsp", "hfp"])), None)
+    check("Bluetooth audio SINK (speaker)", bt_sink is not None,
           bt_sink if bt_sink else "not found — pair earbuds with setup_bluetooth.sh")
+
+    # BT source (microphone)
+    ok3, out3 = _run(["pactl", "list", "sources", "short"])
+    bt_source = next(
+        (l.split("\t")[1] for l in out3.splitlines()
+         if any(k in l.lower() for k in ["bluez", "bluetooth", "hsp", "hfp", "headset", "handsfree"])
+         and "monitor" not in l.lower()),
+        None
+    )
+    check("Bluetooth audio SOURCE (mic)", bt_source is not None,
+          bt_source if bt_source else "not found — switch BT card to HFP profile")
+    if not bt_source:
+        ok4, out4 = _run(["pactl", "list", "cards", "short"])
+        bt_card = next((l.split("\t")[1] for l in out4.splitlines() if "bluez" in l.lower()), None)
+        if bt_card:
+            print(f"      BT card found: {bt_card}")
+            print("      Fix: run scripts/setup_bluetooth.sh (it switches to HFP profile for mic)")
+            print("      Or: pactl set-card-profile <card> headset-head-unit")
 
     # ── Voice STT ─────────────────────────────────────────────────
     section("Voice — STT")

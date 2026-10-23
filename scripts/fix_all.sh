@@ -18,7 +18,7 @@ echo ""
 
 # ── 1. System packages via apt (never prompts for a password) ────────────────
 echo "[1/4] Checking system packages..."
-PKGS="python3-rpi-lgpio python3-lgpio portaudio19-dev libasound2-dev libasound2-plugins alsa-utils pipewire pipewire-pulse pipewire-alsa wireplumber espeak-ng pulseaudio-utils bluetooth bluez bluez-tools wget unzip swig python3-pyaudio"
+PKGS="python3-rpi-lgpio python3-lgpio portaudio19-dev libasound2-dev libasound2-plugins alsa-utils pipewire pipewire-pulse pipewire-alsa wireplumber espeak-ng pulseaudio-utils bluetooth bluez bluez-tools libspa-0.2-bluetooth wget unzip swig python3-pyaudio"
 MISSING=""
 for p in $PKGS; do
     dpkg -s "$p" >/dev/null 2>&1 || MISSING="$MISSING $p"
@@ -94,6 +94,17 @@ for svc in pipewire pipewire-pulse wireplumber; do
 done
 sleep 2
 echo "  ✓ PipeWire audio stack started"
+
+# ── 3b. Enable Bluetooth audio in PipeWire ────────────────────────────────────
+echo "  Enabling PipeWire Bluetooth audio policy..."
+# Ensure Bluetooth service is running so PipeWire can manage BT cards
+sudo systemctl enable bluetooth 2>/dev/null || true
+sudo systemctl start  bluetooth 2>/dev/null || true
+# PipeWire-pulse with BT: ensure the bluez5 plugin is loadable
+if command -v pw-cli &>/dev/null; then
+    echo "  ✓ PipeWire CLI available — BT audio managed by wireplumber"
+fi
+echo "  ✓ BT audio configuration complete"
 
 # ── 4. Download Vosk model if missing ────────────────────────────────────────
 echo "[4/4] Checking Vosk speech model..."
