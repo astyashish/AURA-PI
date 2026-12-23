@@ -1,16 +1,17 @@
 """Flask + SocketIO web server — Aura dashboard and realtime hub."""
 
+import json
 import os
 import sys
-import base64
 from pathlib import Path
 
-from flask import Flask, render_template, request, jsonify, send_from_directory, Response
+from flask import Flask, render_template, request, jsonify, Response
 from flask_socketio import SocketIO, emit
 
 # allow imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from core.assistant import Assistant
 from core.llm_engine import LLMEngine
 from core.command_router import CommandRouter
 from core.vision_engine import VisionEngine
@@ -20,7 +21,8 @@ from hardware.camera_handler import CameraHandler
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = os.getenv("SECRET_KEY", "aura-dev-secret")
-socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading")
+# Same-origin only: other websites must not be able to use the mic or the devices
+socketio = SocketIO(app, async_mode="threading")
 
 # core instances
 llm = LLMEngine(host=os.getenv("OLLAMA_HOST", "http://localhost:11434"))
@@ -28,6 +30,8 @@ gpio = GPIOController()
 router = CommandRouter(gpio)
 camera = CameraHandler()
 vision = VisionEngine(camera, llm)
+assistant = Assistant(llm, router, gpio, vision, camera)
+voice = None        # VoiceAgent, set by init_voice()
 
 camera.start()
 
@@ -79,9 +83,8 @@ def api_status():
         "models": llm.list_models(),
         "current_model": llm.default_model,
         "camera": camera.enabled,
-        "tts": True,        # browser-side
-        "voice": True,      # browser-side
-        "real_gpio": False if "mock" in str(type(gpio).__module__).lower() else True,
+        "voice": voice.status() if voice else None,
+        "real_gpio": gpio.gpio_info()["real_gpio"],
     })
 
 
@@ -217,25 +220,86 @@ def api_clear():
     return jsonify({"success": True})
 
 
-# ── chat (HTTP) — used by Voice mode for low-latency replies ──────────────
+# ── voice ──────────────────────────────────────────────────────────────────
+CONFIG_PATH = Path("config/aura_config.json")
+
+
+def init_voice(config):
+    """Start the microphone, speech recognition and speech output on this machine."""
+    global voice
+    from core.conversation_agent import VoiceAgent
+    from core.voice_input import VoiceInput
+    from core.voice_output import VoiceOutput
+
+    stt = VoiceInput(config)
+    names = ", ".join(d["name"] for d in gpio.devices.values())
+    stt.hint = f"Aura, turn on the light. Devices: {names}."
+    voice = VoiceAgent(stt, VoiceOutput(), assistant, gpio, config, emit=socketio.emit)
+    voice.start()
+    return voice
+
+
+def _save_voice_setting(key, value):
+    cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    cfg.setdefault("voice", {})[key] = value
+    tmp = CONFIG_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(CONFIG_PATH)
+
+
+@app.route("/api/voice/status")
+def api_voice_status():
+    return jsonify(voice.status() if voice else {"enabled": False, "state": "off"})
+
+
+@socketio.on("voice_start")
+def on_voice_start(data=None):
+    if not voice:
+        emit("voice_error", {"message": "Voice is switched off in config/aura_config.json."})
+        return
+    data = data or {}
+    voice.listen_now(continuous=bool(data.get("continuous")), speak=bool(data.get("speak", True)))
+
+
+@socketio.on("voice_finish")
+def on_voice_finish(_=None):
+    if voice:
+        voice.finish()
+
+
+@socketio.on("voice_cancel")
+def on_voice_cancel(_=None):
+    if voice:
+        voice.cancel()
+
+
+@socketio.on("voice_refresh")
+def on_voice_refresh(_=None):
+    if voice:
+        emit("voice_status", voice.status())
+
+
+@socketio.on("voice_settings")
+def on_voice_settings(data):
+    if not voice:
+        return
+    if "mic" in data:
+        voice.set_mic(str(data["mic"]))
+        _save_voice_setting("mic", voice.mic)
+    if "wake_enabled" in data:
+        voice.set_wake_enabled(data["wake_enabled"])
+        _save_voice_setting("wake_word_enabled", voice.wake_enabled)
+
+
+# ── chat (HTTP) ────────────────────────────────────────────────────────────
 @app.route("/api/chat", methods=["POST"])
 def api_chat():
-    data = request.json or {}
-    msg = (data.get("message") or "").strip()
+    msg = ((request.json or {}).get("message") or "").strip()
     if not msg:
         return jsonify({"success": False, "error": "empty"})
-    _refresh_llm_context()
-    response = llm.chat(msg, stream=False)
-    parsed = router.parse_and_execute(response)
-    if parsed["actions_taken"]:
-        _refresh_llm_context()
-        socketio.emit("devices_update", gpio.get_devices_by_room())
-    return jsonify({
-        "success": True,
-        "spoken": parsed["spoken"],
-        "raw": response,
-        "actions": parsed["actions_taken"],
-    })
+    result = assistant.handle(msg)
+    return jsonify({"success": not result.get("error"), "spoken": result["spoken"],
+                    "actions": result["actions"]})
 
 
 # ═══ Socket.IO ══════════════════════════════════════════════════════════════
@@ -244,6 +308,8 @@ def on_connect():
     _refresh_llm_context()
     emit("connected", {"status": "Aura online"})
     emit("devices_update", gpio.get_devices_by_room())
+    if voice:
+        emit("voice_status", voice.status())
     emit("status_update", {
         "ollama": llm.is_available(),
         "model": llm.default_model,
@@ -257,45 +323,16 @@ def on_chat(data):
     if not msg:
         return
     emit("thinking", {"state": True})
-
-    # vision intent
-    if any(k in msg.lower() for k in ["what do you see", "look at", "describe what", "analyze image", "what's in front", "camera view"]):
-        if camera.enabled:
-            emit("log", {"text": "📷 Capturing for analysis..."})
-            result = vision.describe_scene(msg)
-            text = result.get("description", "Camera unavailable.")
-            frame = camera.get_preview_frame()
-            if frame:
-                emit("camera_frame", {"frame": frame, "caption": text[:100]})
-            emit("response_complete", {"text": text, "spoken": text, "actions": []})
-            emit("thinking", {"state": False})
-            return
-
-    # standard LLM chat — stream tokens
-    full = ""
-    for tok in llm.chat(msg, stream=True):
-        full += tok
-        emit("token", {"token": tok})
-
-    parsed = router.parse_and_execute(full)
-    if parsed["actions_taken"]:
-        _refresh_llm_context()
-        socketio.emit("devices_update", gpio.get_devices_by_room())
-        for a in parsed["actions_taken"]:
-            emit("action_executed", a)
-
+    result = assistant.handle(msg, on_token=lambda t: emit("token", {"token": t}))
+    if result.get("frame"):
+        emit("camera_frame", {"frame": result["frame"], "caption": result["text"][:100]})
+    for a in result["actions"]:
+        emit("action_executed", a)
     emit("response_complete", {
-        "text": full,
-        "spoken": parsed["spoken"],
-        "actions": parsed["actions_taken"],
-    })
+        "text": result["text"], "spoken": result["spoken"], "actions": result["actions"]})
     emit("thinking", {"state": False})
-
-
-@socketio.on("voice_transcript")
-def on_voice_transcript(data):
-    """Receive transcript from browser SpeechRecognition and run as chat."""
-    on_chat(data)
+    if data.get("speak") and voice:
+        voice.tts.speak(result["spoken"], blocking=False)
 
 
 @socketio.on("device_toggle")

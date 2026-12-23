@@ -1,249 +1,91 @@
 #!/bin/bash
 # =============================================================================
-#  AURA-PI — Bluetooth Headset/Earbuds Full Setup Script
-#  Works with PipeWire + bluez (Raspberry Pi OS Bookworm)
-#  Supports: TWS earbuds, over-ear headsets, any A2DP/HFP device
+#  AURA-PI — pair Bluetooth earbuds and prove that their microphone works.
 # =============================================================================
+AURA_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$AURA_DIR"
+bash scripts/setup_audio.sh || exit 1
+PY="$AURA_DIR/venv/bin/python"; [ -x "$PY" ] || PY=python3
 
-echo ""
-echo "╔══════════════════════════════════════════════════════╗"
-echo "║   AURA-PI — Bluetooth Audio Setup                   ║"
-echo "╚══════════════════════════════════════════════════════╝"
-echo ""
-
-# ── Pre-checks ────────────────────────────────────────────────────────────────
-if ! systemctl is-active --quiet bluetooth; then
-  echo "Starting Bluetooth service..."
-  sudo systemctl start bluetooth
+# An older version installed this; AURA now reconnects the earbuds itself.
+if [ -f /etc/systemd/system/bt-autoconnect.service ]; then
+    sudo systemctl disable --now bt-autoconnect.service 2>/dev/null
+fi
+# A running AURA holds the microphone and would disturb the test below.
+if systemctl is-active --quiet aura-pi; then
+    echo "Stopping AURA during setup..."
+    sudo systemctl stop aura-pi
+    trap 'sudo systemctl start aura-pi' EXIT
 fi
 
-if ! command -v bluetoothctl &>/dev/null; then
-  echo "Error: bluetoothctl not found. Install with: sudo apt install bluez"
-  exit 1
+bluetoothctl power on >/dev/null
+echo ""
+echo "Put the earbuds in PAIRING MODE (disconnect them from your phone first)."
+read -rp "Press ENTER when their light is blinking... "
+echo "Scanning for 15 seconds..."
+bluetoothctl --timeout 15 scan on >/dev/null 2>&1
+mapfile -t FOUND < <(bluetoothctl devices | sed 's/^Device //' \
+    | grep -vE '^([0-9A-F:]{17}) ([0-9A-F]{2}-){5}')      # hide nameless devices
+if [ "${#FOUND[@]}" = 0 ]; then
+    echo "✗ Nothing found. Put the earbuds in pairing mode and run this again."
+    exit 1
 fi
-
-# ── Check PipeWire/PulseAudio for BT audio ────────────────────────────────────
-BT_AUDIO_OK=false
-if systemctl --user is-active --quiet pipewire-pulse 2>/dev/null; then
-  echo "[OK] PipeWire-Pulse running — Bluetooth audio will work"
-  BT_AUDIO_OK=true
-elif systemctl --user is-active --quiet pulseaudio 2>/dev/null; then
-  echo "[OK] PulseAudio running — checking Bluetooth module..."
-  pactl list modules short 2>/dev/null | grep -q "module-bluetooth" && BT_AUDIO_OK=true
+for i in "${!FOUND[@]}"; do echo "  $((i+1))) ${FOUND[$i]#* }   [${FOUND[$i]%% *}]"; done
+read -rp "Number of your earbuds: " N
+if ! [[ "$N" =~ ^[0-9]+$ ]] || [ "$N" -lt 1 ] || [ "$N" -gt "${#FOUND[@]}" ]; then
+    echo "✗ Not a valid number."; exit 1
 fi
+MAC="${FOUND[$((N-1))]%% *}"
 
-if [ "$BT_AUDIO_OK" = false ]; then
-  echo "[Warning] PipeWire/PulseAudio Bluetooth not confirmed running."
-  echo "  Run setup.sh first to configure audio properly."
-  echo ""
+if ! bluetoothctl info "$MAC" | grep -q "Paired: yes"; then
+    bluetoothctl --timeout 25 scan on >/dev/null 2>&1 &    # must stay discoverable
+    sleep 3
+    bluetoothctl --agent NoInputNoOutput --timeout 20 pair "$MAC"
 fi
-
-# ── Power on Bluetooth adapter ────────────────────────────────────────────────
-echo "Powering on Bluetooth adapter..."
-bluetoothctl power on
-bluetoothctl agent on
-bluetoothctl default-agent
-
-echo ""
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo "  Put your earbuds/headset into PAIRING MODE now."
-echo "  (Usually hold power button 5+ seconds until LED blinks)"
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo ""
-read -p "Press ENTER when earbuds are in pairing mode..."
-
-# ── Scan for devices ──────────────────────────────────────────────────────────
-echo ""
-echo "Scanning for Bluetooth devices (20 seconds)..."
-echo "Look for your device name in the list below:"
-echo ""
-
-# Run scan in background and collect results
-SCAN_RESULTS=$(timeout 20 bluetoothctl scan on 2>&1 &
-  SCAN_PID=$!
-  sleep 20
-  kill $SCAN_PID 2>/dev/null
-  bluetoothctl devices)
-
-# Show discovered devices
-bluetoothctl devices | while read -r line; do
-  echo "  → $line"
+bluetoothctl trust "$MAC" >/dev/null
+for _ in 1 2 3; do
+    bluetoothctl --timeout 15 connect "$MAC" >/dev/null 2>&1
+    bluetoothctl info "$MAC" | grep -q "Connected: yes" && break
+    sleep 2
 done
-
-echo ""
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-read -p "Enter MAC address of your earbuds (e.g. AA:BB:CC:DD:EE:FF): " MAC
-
-if [ -z "$MAC" ]; then
-  echo "No MAC address entered. Exiting."
-  exit 1
+if ! bluetoothctl info "$MAC" | grep -q "Connected: yes"; then
+    echo "✗ Could not connect. Forget the Pi's pairing and retry: bluetoothctl remove $MAC"
+    exit 1
 fi
-
-# Validate MAC format
-if ! echo "$MAC" | grep -qE "^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$"; then
-  echo "Invalid MAC address format. Example: AA:BB:CC:DD:EE:FF"
-  exit 1
-fi
-
-echo ""
-echo "Pairing with $MAC..."
-bluetoothctl pair "$MAC" && echo "  ✓ Paired" || echo "  ⚠ Pairing failed — device may already be paired"
-
-echo "Trusting $MAC..."
-bluetoothctl trust "$MAC" && echo "  ✓ Trusted"
-
-echo "Connecting to $MAC..."
-bluetoothctl connect "$MAC" && echo "  ✓ Connected!" || {
-  echo "  ⚠ Connection failed. Retrying in 3s..."
-  sleep 3
-  bluetoothctl connect "$MAC" && echo "  ✓ Connected on retry!" || echo "  ✗ Connection failed"
-}
-
-sleep 2
-
-# ── Set as default audio sink ─────────────────────────────────────────────────
-echo ""
-echo "Setting Bluetooth device as default audio output..."
-
-# Give PipeWire/PulseAudio time to register the new device
+echo "✓ Connected"
+echo "$MAC" > .bt_device_mac        # AURA reconnects this device automatically
 sleep 3
 
-# Find the BT sink
-BT_SINK=""
-for i in 1 2 3 4 5; do
-  BT_SINK=$(pactl list sinks short 2>/dev/null | \
-    grep -i "bluez\|bluetooth\|a2dp\|hsp" | \
-    head -1 | awk '{print $2}')
-  if [ -n "$BT_SINK" ]; then
-    break
-  fi
-  echo "  Waiting for BT audio sink (attempt $i/5)..."
-  sleep 2
-done
-
-if [ -n "$BT_SINK" ]; then
-  pactl set-default-sink "$BT_SINK"
-  echo "  ✓ Default audio output → $BT_SINK"
-
-  # Also set as default source (microphone) if it has one
-  BT_SOURCE=$(pactl list sources short 2>/dev/null | \
-    grep -i "bluez\|bluetooth\|hsp\|hfp\|headset\|handsfree" | \
-    grep -v monitor | \
-    head -1 | awk '{print $2}')
-  if [ -n "$BT_SOURCE" ]; then
-    pactl set-default-source "$BT_SOURCE"
-    export PULSE_SOURCE="$BT_SOURCE"
-    echo "  ✓ Default microphone → $BT_SOURCE"
-  else
-    echo "  ⚠ No BT microphone source found yet."
-    echo "  Attempting to switch BT card to HFP profile for mic access..."
-    BT_CARD=$(pactl list cards short 2>/dev/null | grep -i bluez | head -1 | awk '{print $2}')
-    if [ -n "$BT_CARD" ]; then
-      for PROFILE in headset-head-unit headset_head_unit hsp_hs hsp; do
-        if pactl set-card-profile "$BT_CARD" "$PROFILE" 2>/dev/null; then
-          echo "  ✓ BT profile switched to $PROFILE (enables mic)"
-          sleep 2
-          BT_SOURCE=$(pactl list sources short 2>/dev/null | \
-            grep -i "bluez\|hsp\|hfp\|headset" | grep -v monitor | \
-            head -1 | awk '{print $2}')
-          if [ -n "$BT_SOURCE" ]; then
-            pactl set-default-source "$BT_SOURCE"
-            export PULSE_SOURCE="$BT_SOURCE"
-            echo "  ✓ Default microphone → $BT_SOURCE"
-          fi
-          break
-        fi
-      done
-    fi
-  fi
-else
-  echo "  ⚠ No Bluetooth audio sink found yet."
-  echo "  The device may still appear — check: pactl list sinks short"
-fi
-
-# ── Save MAC for auto-reconnect ───────────────────────────────────────────────
-AURA_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-echo "$MAC" > "$AURA_DIR/.bt_device_mac"
-echo ""
-echo "  BT MAC saved to .bt_device_mac for auto-reconnect"
-
-# ── Auto-reconnect service ────────────────────────────────────────────────────
-echo ""
-echo "Creating Bluetooth auto-reconnect service..."
-
-# Note: Use double-quoted heredoc so $MAC and $USER expand correctly
-sudo tee /etc/systemd/system/bt-autoconnect.service > /dev/null << SERVICE_EOF
+# ── microphone test ──────────────────────────────────────────────────────────
+"$PY" scripts/test_mic.py; RESULT=$?
+if [ "$RESULT" = 2 ] && ! grep -q "Pi 5" /proc/device-tree/model 2>/dev/null; then
+    # On some Pi 3/4/Zero boards the Bluetooth chip sends call audio to pins instead
+    # of to Linux, so the mic is silent. This tells the chip to send it to Linux.
+    echo "Mic is silent — switching the Bluetooth chip's call-audio routing..."
+    sudo tee /etc/systemd/system/aura-bt-sco.service >/dev/null << 'UNIT'
 [Unit]
-Description=Bluetooth Auto-Connect for AURA-PI
-After=bluetooth.target
-Requires=bluetooth.target
+Description=Route Bluetooth headset audio to Linux (AURA-PI)
+After=bluetooth.service
+Requires=bluetooth.service
 
 [Service]
 Type=oneshot
-RemainAfterExit=yes
-ExecStart=/bin/bash -c 'sleep 5 && bluetoothctl connect ${MAC}'
-User=${USER}
+ExecStartPre=/bin/sleep 3
+ExecStart=/usr/bin/hcitool cmd 0x3F 0x01C 0x01 0x02 0x00 0x01 0x01
 
 [Install]
 WantedBy=multi-user.target
-SERVICE_EOF
-
-sudo systemctl daemon-reload
-sudo systemctl enable bt-autoconnect.service
-echo "  ✓ Auto-reconnect service enabled (connects on boot)"
-
-# ── Test audio ────────────────────────────────────────────────────────────────
-echo ""
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-read -p "Test audio? Play a test beep to your earbuds? (y/N): " TEST_AUDIO
-
-if [[ "$TEST_AUDIO" =~ ^[Yy]$ ]]; then
-  echo "Playing test tone..."
-  if [ -n "$BT_SINK" ]; then
-    # Generate and play a 440Hz beep
-    python3 -c "
-import subprocess, struct, math
-rate=44100; dur=1; freq=440
-samples=[int(32767*math.sin(2*math.pi*freq*i/rate)) for i in range(rate*dur)]
-import wave, tempfile, os
-f=tempfile.NamedTemporaryFile(suffix='.wav',delete=False)
-with wave.open(f.name,'w') as w:
-    w.setnchannels(1);w.setsampwidth(2);w.setframerate(rate)
-    w.writeframes(struct.pack('<'+'h'*len(samples),*samples))
-subprocess.run(['paplay','--device','$BT_SINK',f.name])
-os.unlink(f.name)
-" 2>/dev/null && echo "  ✓ Test tone played!" || \
-    speaker-test -t sine -f 440 -l 1 -s 1 2>/dev/null || \
-    echo "  ⚠ Could not play test tone (earbuds should still work with AURA)"
-  fi
+UNIT
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now aura-bt-sco.service
+    bluetoothctl disconnect "$MAC" >/dev/null; sleep 3
+    bluetoothctl --timeout 15 connect "$MAC" >/dev/null; sleep 3
+    "$PY" scripts/test_mic.py; RESULT=$?
 fi
-
-# ── Test microphone ───────────────────────────────────────────────────────────
-if [ -n "$BT_SOURCE" ]; then
-  echo ""
-  read -p "Test microphone recording (3 seconds)? (y/N): " TEST_MIC
-  if [[ "$TEST_MIC" =~ ^[Yy]$ ]]; then
-    echo "Recording 3 seconds from BT microphone..."
-    arecord -D "pulse" -f S16_LE -r 16000 -c 1 -d 3 /tmp/aura_mic_test.wav 2>/dev/null && \
-      echo "  ✓ Microphone recording OK (saved to /tmp/aura_mic_test.wav)" || \
-      echo "  ⚠ Mic recording failed — check: pactl list sources short"
-  fi
+echo ""
+if [ "$RESULT" = 0 ]; then
+    echo "✓ Earbuds are ready. Start AURA with: bash start.sh"
+else
+    echo "✗ The earbuds are connected but the microphone test failed (see above)."
 fi
-
-echo ""
-echo "╔══════════════════════════════════════════════════════╗"
-echo "║   ✓  Bluetooth Setup Complete!                      ║"
-echo "╚══════════════════════════════════════════════════════╝"
-echo ""
-echo "  Your earbuds ($MAC) are paired and set as default."
-echo "  AURA-PI voice input/output will use them automatically."
-echo ""
-echo "  Useful commands:"
-echo "    pactl list sinks short          # list audio outputs"
-echo "    pactl list sources short        # list audio inputs"
-echo "    bluetoothctl devices            # list paired devices"
-echo "    bluetoothctl connect $MAC   # manually reconnect"
-echo ""
-echo "  Start AURA-PI:"
-echo "    source venv/bin/activate && python main.py"
-echo ""
+exit $RESULT

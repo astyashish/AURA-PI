@@ -9,7 +9,13 @@
     "default": "qwen2.5:3b",
     "vision": "llava:7b",
     "fast": "qwen2.5:0.5b",
-    "available": ["qwen2.5:3b", "qwen2.5:0.5b", "llava:7b", "gemma2:2b", "mistral:7b"]
+    "available": [
+      "qwen2.5:3b",
+      "qwen2.5:0.5b",
+      "llava:7b",
+      "gemma2:2b",
+      "mistral:7b"
+    ]
   },
   "ollama": {
     "host": "http://localhost:11434",
@@ -18,9 +24,15 @@
   "voice": {
     "enabled": true,
     "wake_word": "aura",
+    "wake_word_enabled": true,
+    "mic": "auto",
+    "language": "en",
+    "whisper_model": "base.en",
+    "silence_seconds": 2.0,
     "listen_timeout": 10,
-    "silence_threshold": 500,
-    "sample_rate": 16000
+    "follow_up_seconds": 6,
+    "max_seconds": 30,
+    "energy_floor": 200
   },
   "web": {
     "host": "0.0.0.0",

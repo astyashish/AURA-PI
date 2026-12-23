@@ -8,6 +8,7 @@ Usage:
     python scripts/diagnose.py
 """
 
+import json
 import os
 import sys
 import subprocess
@@ -53,6 +54,7 @@ def main():
 
     # ── GPIO ──────────────────────────────────────────────────────
     section("GPIO")
+    REAL_GPIO = False
     try:
         from hardware.gpio_controller import GPIOController, GPIO_BACKEND, REAL_GPIO
         ctrl = GPIOController()
@@ -82,112 +84,33 @@ def main():
 
     # ── Audio ─────────────────────────────────────────────────────
     section("Audio")
-
-    # PyAudio
-    try:
-        import pyaudio
-        pa = pyaudio.PyAudio()
-        n_in = sum(1 for i in range(pa.get_device_count())
-                   if pa.get_device_info_by_index(i).get("maxInputChannels", 0) > 0)
-        n_out = sum(1 for i in range(pa.get_device_count())
-                    if pa.get_device_info_by_index(i).get("maxOutputChannels", 0) > 0)
-        check("PyAudio installed", True, f"{n_in} input, {n_out} output devices")
-
-        # List input devices
-        print("    Input devices:")
-        for i in range(pa.get_device_count()):
-            info = pa.get_device_info_by_index(i)
-            if info.get("maxInputChannels", 0) > 0:
-                name = info.get("name", "")
-                print(f"      [{i}] {name}")
-        print("    Output devices:")
-        for i in range(pa.get_device_count()):
-            info = pa.get_device_info_by_index(i)
-            if info.get("maxOutputChannels", 0) > 0:
-                name = info.get("name", "")
-                print(f"      [{i}] {name}")
-        pa.terminate()
-    except ImportError:
-        check("PyAudio installed", False, "run: pip install pyaudio")
-    except Exception as e:
-        check("PyAudio", False, str(e))
-
-    # PulseAudio/PipeWire
+    from core.audio_devices import bluetooth_cards, choose_mic, list_mics, mic_profiles, output_sink
     ok, out = _run(["pactl", "info"])
-    check("PulseAudio/PipeWire running", ok,
-          out.split("\n")[0] if ok else "run: systemctl --user start pipewire pipewire-pulse")
+    check("Sound server running", ok, "" if ok else "run: bash scripts/setup_audio.sh")
+    cards = bluetooth_cards()
+    check("Earbuds connected", bool(cards),
+          ", ".join(c["label"] for c in cards) or "run: bash scripts/setup_bluetooth.sh")
+    for c in cards:
+        check(f"{c['label']} offers a microphone", bool(mic_profiles(c)),
+              ", ".join(mic_profiles(c)) or "music profile only")
+    for m in list_mics():
+        print(f"      mic: {m['label']}")
+    mic = choose_mic()
+    check("Microphone that AURA will use", mic is not None, mic["label"] if mic else "none")
+    print(f"      speaker: {output_sink() or 'system default'}")
+    print("      record a test: venv/bin/python scripts/test_mic.py")
 
-    # BT sink (speaker)
-    ok2, out2 = _run(["pactl", "list", "sinks", "short"])
-    bt_sink = next((l.split("\t")[1] for l in out2.splitlines()
-                    if any(k in l.lower() for k in ["bluez", "bluetooth", "a2dp", "hsp", "hfp"])), None)
-    check("Bluetooth audio SINK (speaker)", bt_sink is not None,
-          bt_sink if bt_sink else "not found — pair earbuds with setup_bluetooth.sh")
-
-    # BT source (microphone)
-    ok3, out3 = _run(["pactl", "list", "sources", "short"])
-    bt_source = next(
-        (l.split("\t")[1] for l in out3.splitlines()
-         if any(k in l.lower() for k in ["bluez", "bluetooth", "hsp", "hfp", "headset", "handsfree"])
-         and "monitor" not in l.lower()),
-        None
-    )
-    check("Bluetooth audio SOURCE (mic)", bt_source is not None,
-          bt_source if bt_source else "not found — switch BT card to HFP profile")
-    if not bt_source:
-        ok4, out4 = _run(["pactl", "list", "cards", "short"])
-        bt_card = next((l.split("\t")[1] for l in out4.splitlines() if "bluez" in l.lower()), None)
-        if bt_card:
-            print(f"      BT card found: {bt_card}")
-            print("      Fix: run scripts/setup_bluetooth.sh (it switches to HFP profile for mic)")
-            print("      Or: pactl set-card-profile <card> headset-head-unit")
-
-    # ── Voice STT ─────────────────────────────────────────────────
-    section("Voice — STT")
-
-    vosk_model = Path("models/vosk-model-small-en-us-0.15")
-    check("Vosk model exists", vosk_model.exists(),
-          str(vosk_model) if not vosk_model.exists() else "")
-    try:
-        import vosk
-        check("Vosk library", True, f"version {vosk.__version__}")
-    except ImportError:
-        check("Vosk library", False, "run: pip install vosk")
-
-    try:
-        from faster_whisper import WhisperModel
-        check("faster-whisper library", True)
-    except ImportError:
-        check("faster-whisper library", False, "run: pip install faster-whisper")
-
-    try:
-        from core.voice_input import VoiceInput
-        vi = VoiceInput()
-        check("VoiceInput initialized", True, f"enabled={vi.enabled}, whisper={vi.whisper_enabled}")
-        if vi.enabled:
-            devs = vi.list_audio_devices()
-            check(f"Audio input devices ({len(devs)})", len(devs) > 0)
-    except Exception as e:
-        check("VoiceInput", False, str(e))
-
-    # ── Voice TTS ─────────────────────────────────────────────────
-    section("Voice — TTS")
-
-    ok, _ = _run(["/usr/local/bin/piper", "--version"])
-    check("Piper TTS binary", ok, "/usr/local/bin/piper")
-
-    piper_voice = Path("models/voices/en_US-lessac-medium.onnx")
-    check("Piper voice model", piper_voice.exists(), str(piper_voice))
-
-    ok, _ = _run(["espeak-ng", "--version"])
-    check("espeak-ng (fallback)", ok)
-
-    try:
-        from core.voice_output import VoiceOutput
-        vo = VoiceOutput()
-        check("VoiceOutput initialized", vo.enabled, f"engine={vo.engine}")
-    except Exception as e:
-        check("VoiceOutput", False, str(e))
+    # ── Speech ────────────────────────────────────────────────────
+    section("Speech")
+    from core.voice_input import VoiceInput
+    from core.voice_output import VoiceOutput
+    with open("config/aura_config.json", encoding="utf-8") as f:
+        stt = VoiceInput({**json.load(f).get("voice", {}), "whisper_model": ""})
+    check("Speech to text (Vosk)", stt.enabled, "" if stt.enabled else "run: bash models/download_models.sh")
+    check("Whisper model downloaded", any(Path("models/whisper").glob("*whisper*")),
+          "optional, more accurate")
+    tts = VoiceOutput()
+    check("Text to speech", tts.enabled, tts.engine or "run: sudo apt install espeak-ng")
 
     # ── Bluetooth ─────────────────────────────────────────────────
     section("Bluetooth")

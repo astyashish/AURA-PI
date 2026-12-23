@@ -1,19 +1,14 @@
 flask==3.0.3
 flask-socketio==5.3.6
 python-socketio==5.11.2
-eventlet==0.35.2
-ollama==0.2.1
 vosk==0.3.45
-pyaudio==0.2.14
+sounddevice>=0.4.6; sys_platform != "linux"
+pyttsx3>=2.90; sys_platform == "win32"
 opencv-python>=4.9.0.80
 pillow>=10.4.0
 python-dotenv==1.0.1
 requests==2.32.3
 numpy>=1.26.4
-pydantic>=2.7.1
-aiofiles==23.2.1
 faster-whisper>=1.0.0
-# GPIO — installed separately by setup.sh based on Pi model:
-#   Pi 5: rpi-lgpio (pip install rpi-lgpio) + lgpio (pip install lgpio)
-#   Pi 4: RPi.GPIO (pip install RPi.GPIO)
-#   Windows/dev: mock GPIO (no install needed)
+# On the Pi the GPIO libraries (python3-lgpio, python3-rpi-lgpio) come from apt, see setup.sh.
+# Audio capture and playback use PipeWire's parec/paplay, no Python package needed.

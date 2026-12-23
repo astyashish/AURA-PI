@@ -70,7 +70,7 @@ SPOKEN: Living room light is now on.
 ACTION: {"action":"gpio_control","device":"living room light","state":true}
 ```
 
-`CommandRouter` JSON parse karta hai, device ya room resolve karta hai, aur result mein `success`, `device_id`, `state`, `intensity`, ya `error` return karta hai. Invalid JSON par natural-language fallback attempt hota hai.
+`CommandRouter` JSON parse karta hai, device ya room resolve karta hai, aur result mein `success`, `device_id`, `state`, `intensity`, ya `error` return karta hai. Clear commands (jaise "turn on the bedroom light") LLM ke bina seedhe `handle_user_text()` se execute hote hain; baaki requests LLM ke paas jaati hain. LLM ke normal jawab se koi device action nahi hota, sirf `ACTION` block se.
 
 ## GPIO mapping
 
@@ -103,7 +103,7 @@ Note: GPIO 26 multiple configured devices share kar raha hai (`ashish`, `lamp`, 
 
 ## Authorization/safety layer
 
-Current code mein authentication ya authorization layer implemented nahi hai. Flask routes `0.0.0.0` par expose ho sakte hain, CORS `*` configured hai, aur device-control endpoints login/token check nahi karte.
+Current code mein authentication ya authorization layer implemented nahi hai. Flask routes `0.0.0.0` par expose ho sakte hain, Socket.IO sirf same-origin allow karta hai, lekin device-control endpoints login/token check nahi karte.
 
 Jo basic validation present hai:
 
@@ -120,7 +120,7 @@ Production ya network use se pehle authentication, HTTPS/reverse proxy, allowlis
 Architecture offline-first hai:
 
 - Ollama localhost `http://localhost:11434` par call hota hai.
-- Vosk speech-to-text aur Piper text-to-speech local components ke liye configured hain.
+- Vosk + Whisper speech-to-text aur Piper text-to-speech Pi par local chalte hain; browser sirf UI hai aur koi CDN use nahi karta.
 - GPIO non-Pi environment mein mock implementation use karta hai.
 - Camera aur vision processing local code path se hoti hai.
 
@@ -128,7 +128,7 @@ Current automated tests:
 
 ```text
 pytest -q
-5 passed
+40 passed
 ```
 
 GPIO tests mock mode mein on/off, toggle, state lookup, aur name resolution check karte hain. LLM command test `ACTION` parsing aur routing check karta hai. Voice tests missing dependencies ke case mein graceful initialization check karte hain.
@@ -160,7 +160,7 @@ Is metric ko report karne ke liye Raspberry Pi par idle, voice-only, normal chat
 
 Current repository evidence ke hisaab se:
 
-- Automated suite: `5 passed`.
+- Automated suite: `40 passed`.
 - Dedicated command-routing test: 1 representative JSON command successfully routed.
 - GPIO test: on, off, toggle, state lookup, aur name resolution checks pass.
 - Total real-user commands, accuracy percentage, ya command confusion matrix recorded nahi hai.

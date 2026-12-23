@@ -2,7 +2,7 @@
 AURA-PI — Main Entry Point
 100% local / offline on Raspberry Pi.
   - GPIO via lgpio (Pi 5) or RPi.GPIO (Pi 4)
-  - STT via Vosk (wake) + Whisper (chat)
+  - STT via Vosk (live) + Whisper (final text)
   - TTS via Piper → espeak-ng → espeak
   - LLM via Ollama (local)
   - BT earbuds auto-routed via PipeWire/PulseAudio
@@ -11,13 +11,11 @@ AURA-PI — Main Entry Point
 import os
 import sys
 import json
-import time
 
 if sys.stdout.encoding != "utf-8":
     sys.stdout.reconfigure(encoding="utf-8")
 
 import threading
-from pathlib import Path
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -64,97 +62,13 @@ def check_gpio():
 
 
 def check_audio():
-    try:
-        import subprocess
-        r = subprocess.run(
-            ["pactl", "list", "sinks", "short"],
-            capture_output=True, text=True, timeout=3
-        )
-        bt = next(
-            (l.split("\t")[1] for l in r.stdout.splitlines()
-             if any(k in l.lower() for k in ["bluez", "bluetooth", "a2dp"])),
-            None
-        )
-        if bt:
-            print(f"  ✓  Bluetooth audio: {bt}")
-        else:
-            print("  ℹ  No BT sink — using default audio")
-            print("     Pair earbuds: bash scripts/setup_bluetooth.sh")
-    except Exception:
-        print("  ℹ  Audio status check skipped")
-
-
-# ── Voice loop (runs forever in background) ───────────────────────────────────
-
-def run_voice_loop(config, stt, tts, llm, gpio, router):
-    """
-    Continuous loop:
-      wait_for_wake_word → conversation → wait_for_wake_word → ...
-    Restarts automatically if any error occurs.
-    """
-    from core.conversation_agent import ConversationAgent
-    agent     = ConversationAgent(stt, tts, llm, router)
-    wake_word = config.get("aura", {}).get("wake_word", "aura")
-
-    print(f"\n  ✓  Voice loop active — say '{wake_word}' to start talking\n")
-
-    while True:
-        try:
-            stt.wait_for_wake_word(wake_word)
-            gpio.pulse_status_led("speaking", times=2, delay=0.08)
-            agent.start_conversation()
-        except KeyboardInterrupt:
-            break
-        except Exception as e:
-            print(f"  [Voice] Error in voice loop: {e} — restarting in 3s")
-            time.sleep(3)
-
-
-def start_voice_thread(config):
-    """
-    Build all voice components and start the background voice loop.
-    Returns the thread (already started) or None if voice is disabled/broken.
-    """
-    if not config.get("voice", {}).get("enabled", True):
-        print("  ℹ  Voice disabled in config")
-        return None
-
-    # Lazy imports — these may print their own status messages
-    from core.voice_input  import VoiceInput
-    from core.voice_output import VoiceOutput
-
-    # Share the SAME gpio/llm/router instances as the web dashboard so voice,
-    # text and UI always agree on device state (a 2nd controller desyncs pins).
-    from web.app import gpio, llm, router
-
-    stt  = VoiceInput()
-    tts  = VoiceOutput()
-
-    # Inject device context into LLM system prompt
-    try:
-        llm.update_device_context(gpio.get_devices_by_room())
-    except Exception:
-        pass
-
-    if not stt.enabled:
-        print("  ⚠  Voice INPUT disabled (no mic / Vosk model missing)")
-        print("     Text commands still work via the web dashboard.")
-
-    if not tts.enabled:
-        print("  ⚠  Voice OUTPUT disabled (no TTS engine found)")
-        print("     Install: sudo apt-get install espeak-ng")
-
-    if not stt.enabled and not tts.enabled:
-        return None   # nothing to do in voice thread
-
-    t = threading.Thread(
-        target=run_voice_loop,
-        args=(config, stt, tts, llm, gpio, router),
-        daemon=True,
-        name="voice-loop",
-    )
-    t.start()
-    return t
+    from core.audio_devices import choose_mic, output_sink
+    mic = choose_mic()
+    if mic:
+        print(f"  ✓  Microphone: {mic['label']}")
+    else:
+        print("  ⚠  No microphone — pair your earbuds: bash scripts/setup_bluetooth.sh")
+    print(f"  ℹ  Speaker: {output_sink() or 'system default'}")
 
 
 # ── Main ─────────────────────────────────────────────────────────────────────
@@ -164,30 +78,28 @@ def main():
     config = load_config()
 
     print("\nSystem status:")
-    check_ollama()
+    ollama_ok = check_ollama()
     check_gpio()
     check_audio()
 
-    # Start voice listener in background
-    voice_thread = start_voice_thread(config)
+    from web import app as server
 
-    # Start web server
+    if ollama_ok:
+        threading.Thread(target=server.llm.warm_up, daemon=True, name="llm-warm-up").start()
+
+    voice_cfg = config.get("voice", {})
+    if voice_cfg.get("enabled", True) and os.getenv("ENABLE_VOICE", "true").lower() != "false":
+        voice = server.init_voice(voice_cfg)
+        if voice.stt.enabled and voice.wake_enabled:
+            print(f"  ✓  Say '{voice.wake.word}' or press the mic button in the dashboard")
+    else:
+        print("  ℹ  Voice disabled in config")
+
     host = os.getenv("FLASK_HOST", config.get("web", {}).get("host", "0.0.0.0"))
     port = int(os.getenv("FLASK_PORT", config.get("web", {}).get("port", 5000)))
-
-    try:
-        import socket
-        ip = socket.gethostbyname(socket.gethostname())
-    except Exception:
-        ip = "<your-pi-ip>"
-
-    print(f"\n  Web dashboard:")
-    print(f"    http://localhost:{port}")
-    print(f"    http://{ip}:{port}")
-    print(f"\n  Press Ctrl+C to stop\n")
-
-    from web.app import run_server
-    run_server(host=host, port=port)
+    print(f"\n  Web dashboard: http://localhost:{port}   (or http://<this-pi's-ip>:{port})")
+    print("  Press Ctrl+C to stop\n")
+    server.run_server(host=host, port=port)
 
 
 if __name__ == "__main__":

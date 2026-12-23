@@ -2,6 +2,11 @@
    AURA-PI v2 Dashboard — Sci-Fi HUD
    ═══════════════════════════════════════════════════════ */
 
+@font-face { font-family: 'Orbitron'; font-weight: 400 900; font-display: swap;
+  src: url(/static/vendor/orbitron.woff2) format('woff2'); }
+@font-face { font-family: 'Share Tech Mono'; font-display: swap;
+  src: url(/static/vendor/sharetech.woff2) format('woff2'); }
+
 :root {
   --bg-void: #000408;
   --bg-dark: #020a12;
@@ -459,3 +464,14 @@ html, body {
   .title-block h1 { font-size: 20px; letter-spacing: 3px; }
   .hud-status { gap: 4px; }
 }
+
+/* ── microphone bar ── */
+.mic-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 8px 14px;
+  border-top: 1px solid var(--border); background: var(--bg-dark); font-size: 12px; }
+.mic-status { color: var(--text-dim); min-width: 170px; }
+.mic-status.live { color: var(--green); }
+.mic-status.error { color: var(--red); }
+.mic-meter { flex: 1; min-width: 60px; height: 4px; background: var(--border); }
+.mic-meter i { display: block; height: 100%; width: 0; background: var(--green); transition: width .12s linear; }
+.mic-opt { display: flex; align-items: center; gap: 6px; color: var(--text-dim); }
+.mic-opt select { max-width: 220px; }

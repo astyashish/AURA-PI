@@ -1,135 +1,279 @@
 """
-Conversation Agent — full two-way voice chat loop.
-100% offline using Vosk (wake) + Whisper (chat) + Ollama LLM + Piper TTS.
+Voice Agent — owns the microphone and runs spoken conversations.
 
-Flow:
-  wait_for_wake_word → speak "I'm listening" → listen_once →
-  LLM chat → parse_and_execute → speak response → repeat
+One thread, one microphone, one state:
+
+    idle ──wake word / mic button──▶ listening ──long pause──▶ transcribing
+      ▲                                                             │
+      └──────────── speaking ◀──────── thinking ◀───────────────────┘
+
+The dashboard follows along through the emit(event, data) callback.
 """
 
-import time
 import threading
+import time
+from pathlib import Path
+
+from core.audio_devices import MicError, MicStream, bluetooth_connect, choose_mic, list_mics
+from core.wake_word import WakeWord
+
+SLEEP_PHRASES = {"goodbye", "good bye", "bye", "bye bye", "stop listening", "go to sleep",
+                 "stop", "cancel", "never mind", "nevermind", "thats all"}
 
 
-class ConversationAgent:
-    def __init__(self, stt, tts, llm, router, sleep_words=None):
-        self.stt   = stt
-        self.tts   = tts
-        self.llm   = llm
-        self.router = router
-        self.sleep_words = sleep_words or [
-            "goodbye", "stop listening", "bye", "sleep",
-            "au revoir", "adiós", "bandh karo",
-        ]
-        self.active = False
-        self._thread = None
+class VoiceAgent:
+    def __init__(self, stt, tts, assistant, gpio, config=None, emit=None,
+                 open_stream=MicStream, bt_mac_file=".bt_device_mac"):
+        c = config or {}
+        self.stt = stt
+        self.tts = tts
+        self.assistant = assistant
+        self.gpio = gpio
+        self.wake = WakeWord(c.get("wake_word", "aura"), c.get("wake_aliases"))
+        self.wake_enabled = bool(c.get("wake_word_enabled", True))
+        self.mic = c.get("mic", "auto")
+        self.follow_up_seconds = float(c.get("follow_up_seconds", 6))
+        self.state = "idle"
+        self.error = ""
+        self._emit = emit or (lambda event, data: None)
+        self._open_stream = open_stream
+        self._stream = None
+        self._bt_mac_file = Path(bt_mac_file)
+        self._request = None            # pending button press
+        self._lock = threading.Lock()
+        self._poke = threading.Event()  # wakes the idle loop
+        self._finish = threading.Event()
+        self._cancel = threading.Event()
+        self._reopen = threading.Event()
+        self._running = False
 
-    # ── Public API ───────────────────────────────────────────────────────────
+    # ── control (called from the web server) ─────────────────────────────────
 
-    def start_conversation(self):
-        """Run a full conversation turn (blocking). Called after wake word."""
-        if self.active:
+    def start(self):
+        self._running = True
+        threading.Thread(target=self._loop, daemon=True, name="voice-agent").start()
+        threading.Thread(target=self._keep_bluetooth, daemon=True, name="bt-connect").start()
+
+    def shutdown(self):
+        self._running = False
+        self.cancel()
+
+    def listen_now(self, continuous=False, speak=True):
+        """Mic button pressed."""
+        if not self.stt.enabled:
+            return self._fail("Speech model missing. Run: bash models/download_models.sh")
+        if self.state in ("listening", "transcribing", "thinking"):
             return
-        self.active = True
+        self.tts.stop()                 # pressing the button interrupts speech
+        with self._lock:
+            self._request = {"continuous": continuous, "speak": speak}
+        self._poke.set()
 
+    def finish(self):
+        """Mic button pressed again: answer now, don't wait for the pause."""
+        self._finish.set()
+
+    def cancel(self):
+        """Stop everything and go back to idle."""
+        with self._lock:
+            self._request = None
+        self._cancel.set()
+        self.tts.stop()
+        self._poke.set()
+
+    def set_wake_enabled(self, on):
+        self.wake_enabled = bool(on)
+        self._poke.set()
+        self.publish()
+
+    def set_mic(self, mic_id):
+        self.mic = mic_id
+        self.error = ""
+        self._reopen.set()
+        self._poke.set()
+        self.publish()
+
+    def status(self):
+        mics = list_mics()
+        active = choose_mic(self.mic, mics)
+        return {"state": self.state, "error": self.error, "enabled": self.stt.enabled,
+                "stt": self.stt.engine, "tts": self.tts.engine or "none",
+                "wake_word": self.wake.word, "wake_enabled": self.wake_enabled,
+                "mics": mics, "mic": self.mic,
+                "active_mic": active["label"] if active else ""}
+
+    def publish(self):
+        self._emit("voice_status", self.status())
+
+    # ── state ────────────────────────────────────────────────────────────────
+
+    def _set_state(self, state):
+        if state == self.state:
+            return
+        self.state = state
+        self._emit("voice_state", {"state": state})
+        self.gpio.set_status_led("thinking", state in ("transcribing", "thinking"))
+        self.gpio.set_status_led("speaking", state == "speaking")
+
+    def _fail(self, message):
+        if message != self.error:
+            print(f"[Voice] {message}")
+        self.error = message
+        self._emit("voice_error", {"message": message})
+
+    # ── main loop ────────────────────────────────────────────────────────────
+
+    def _loop(self):
+        while self._running:
+            with self._lock:
+                request, self._request = self._request, None
+            try:
+                if request:
+                    self._get_stream().flush()
+                    self._converse(**request)
+                elif self.wake_enabled and self.stt.enabled:
+                    self._wait_for_wake()
+                else:
+                    self._close_stream()    # lets the earbuds rest
+                    self._wait_poke(60)
+            except MicError as e:
+                self._close_stream()
+                self._set_state("idle")
+                if request or str(e) != self.error:
+                    self._fail(str(e))
+                self._wait_poke(5)
+            except Exception as e:
+                self._close_stream()
+                self._set_state("idle")
+                self._fail(f"Voice error: {e}")
+                self._wait_poke(3)
+        self._close_stream()
+
+    def _wait_poke(self, seconds):
+        self._poke.wait(seconds)
+        self._poke.clear()
+
+    def _get_stream(self):
+        if self._reopen.is_set():
+            self._reopen.clear()
+            self._close_stream()
+        if self._stream is None:
+            self._stream = self._open_stream(self.mic)
+            self.error = ""
+            self.publish()
+        return self._stream
+
+    def _close_stream(self):
+        if self._stream:
+            self._stream.close()
+            self._stream = None
+
+    def _wait_for_wake(self):
+        stream = self._get_stream()
+        self._poke.clear()
+        heard = self.stt.wait_for_wake(
+            stream, self.wake,
+            interrupted=lambda: (self._request is not None or self._reopen.is_set()
+                                 or not self.wake_enabled or not self._running),
+            muted=lambda: self.tts.speaking)
+        if heard is not None:
+            print("[Voice] Wake word heard")
+            self.tts.chime()
+            self._converse(preroll=heard, follow_up=True)
+
+    # ── conversation ─────────────────────────────────────────────────────────
+
+    def _converse(self, continuous=False, speak=True, preroll=b"", follow_up=False):
+        self._cancel.clear()
+        first = True
         try:
-            self._run_conversation()
-        except Exception as e:
-            print(f"[Agent] Unexpected error: {e}")
+            while not self._cancel.is_set() and self._request is None:
+                text = self._hear(preroll, None if first else self.follow_up_seconds)
+                if self._cancel.is_set():
+                    return
+                if not text:
+                    if first:
+                        self._emit("voice_nothing", {})
+                    return
+                if self._is_sleep(text):
+                    self._emit("voice_final", {"text": text})
+                    self._emit("response_complete",
+                               {"text": "Okay.", "spoken": "Okay.", "actions": []})
+                    if speak:
+                        self._say("Okay.")
+                    return
+                self._respond(text, speak)
+                first, preroll = False, b""
+                if not (continuous or follow_up):
+                    return
+                self._get_stream().flush()      # drop our own voice
         finally:
-            self.active = False
+            self._emit("thinking", {"state": False})
+            self._set_state("idle")
 
-    def start_in_background(self):
-        t = threading.Thread(
-            target=self.start_conversation, daemon=True, name="conv-agent"
-        )
-        t.start()
-        self._thread = t
-        return t
+    def _hear(self, preroll, no_speech_timeout):
+        self._finish.clear()
+        stream = self._get_stream()
+        self._set_state("listening")
+        last = [0.0]
 
-    # ── Core conversation loop ───────────────────────────────────────────────
+        def level(v):
+            if time.monotonic() - last[0] > 0.15:
+                last[0] = time.monotonic()
+                self._emit("voice_level", {"level": round(v, 3)})
 
-    def _run_conversation(self):
-        print("\n[Agent] ── Conversation started ──")
+        return self.stt.listen(
+            stream, preroll=preroll, wake=self.wake, no_speech_timeout=no_speech_timeout,
+            on_partial=lambda t: self._emit("voice_partial", {"text": t}),
+            on_level=level, finish=self._finish.is_set, cancelled=self._cancel.is_set,
+            on_transcribing=lambda: self._set_state("transcribing"))
 
-        # Signal the user that AURA is ready
-        self.tts.speak("Yes, I'm listening.", blocking=False, lang="en")
-        time.sleep(0.3)
+    @staticmethod
+    def _is_sleep(text):
+        t = "".join(ch for ch in text.lower() if ch.isalnum() or ch == " ")
+        return " ".join(t.split()) in SLEEP_PHRASES
 
-        consecutive_silences = 0
-        max_silences = 2   # exit after 2 silent turns
+    def _respond(self, text, speak):
+        print(f"[Voice] You: {text}")
+        self._emit("voice_final", {"text": text})
+        self._set_state("thinking")
+        self._emit("thinking", {"state": True})
+        result = self.assistant.handle(
+            text, on_token=lambda t: self._emit("token", {"token": t}),
+            cancelled=self._cancel.is_set)
+        self._emit("thinking", {"state": False})
+        if self._cancel.is_set():
+            self._emit("response_complete", {"text": "(cancelled)", "spoken": "", "actions": []})
+            return
+        print(f"[Voice] Aura: {result['spoken']}")
+        if result.get("frame"):
+            self._emit("camera_frame", {"frame": result["frame"], "caption": result["spoken"][:100]})
+        self._emit("response_complete", {
+            "text": result["text"], "spoken": result["spoken"], "actions": result["actions"]})
+        if speak:
+            self._say(result["spoken"])
 
-        while self.active:
-            # ── Listen ──────────────────────────────────────────────────────
-            # Use Whisper for multi-turn chat (multilingual + better accuracy)
-            # Fall back to Vosk result if Whisper unavailable
-            text = self.stt.listen_once(timeout=8, use_whisper=self.stt.whisper_enabled)
+    def _say(self, text):
+        self._set_state("speaking")
+        self.tts.speak(text)
 
-            if not text:
-                consecutive_silences += 1
-                print(f"[Agent] Silence ({consecutive_silences}/{max_silences})")
-                if consecutive_silences >= max_silences:
-                    print("[Agent] Timeout — returning to wake-word mode")
-                    self.tts.speak("Going back to sleep. Say 'Aura' to wake me.",
-                                   blocking=False)
-                    break
-                continue
-            consecutive_silences = 0
+    # ── earbuds ──────────────────────────────────────────────────────────────
 
-            print(f"[Agent] 👤 User: {text}")
-
-            # ── Sleep / stop words ──────────────────────────────────────────
-            if any(w in text.lower() for w in self.sleep_words):
-                lang = getattr(self.stt, "last_language", "en")
-                print("[Agent] Sleep word detected — ending conversation")
-                self.tts.speak("Goodbye!", blocking=True, lang=lang)
-                break
-
-            # ── Status LED: thinking ────────────────────────────────────────
-            self._set_status_led("thinking", True)
-
-            # ── LLM response ────────────────────────────────────────────────
-            lang = getattr(self.stt, "last_language", "en")
-            print("[Agent] 🤔 Thinking...")
-
+    def _keep_bluetooth(self):
+        """Reconnect the paired earbuds whenever they are switched on again."""
+        while self._running:
             try:
-                response = self.llm.chat(text)
+                if self._bt_mac_file.exists():
+                    mac = self._bt_mac_file.read_text().strip()
+                    before = any(m["bluetooth"] for m in list_mics())
+                    if mac and not before and bluetooth_connect(mac):
+                        time.sleep(3)
+                        if any(m["bluetooth"] for m in list_mics()):
+                            print("[Voice] Earbuds connected")
+                            self.error = ""
+                            self._reopen.set()
+                            self._poke.set()
+                            self.publish()
             except Exception as e:
-                print(f"[Agent] LLM error: {e}")
-                response = "Sorry, I had trouble thinking. Please try again."
-
-            self._set_status_led("thinking", False)
-            print(f"[Agent] 🤖 AURA: {response[:120]}{'...' if len(response)>120 else ''}")
-
-            # ── Execute any GPIO / device actions ───────────────────────────
-            try:
-                result = self.router.parse_and_execute(response)
-                spoken = result.get("spoken", response)
-                if result.get("actions_taken"):
-                    for a in result["actions_taken"]:
-                        if a.get("success"):
-                            print(f"[Agent]    ✓ {a.get('message','')}")
-            except Exception as e:
-                print(f"[Agent] Router error: {e}")
-                spoken = response
-
-            # ── Speak ────────────────────────────────────────────────────────
-            self._set_status_led("speaking", True)
-            self.tts.speak(spoken, blocking=True, lang=lang)
-            self._set_status_led("speaking", False)
-
-            print("[Agent] Resuming listen...")
-
-        self.active = False
-        print("[Agent] ── Conversation ended ──\n")
-
-    # ── Status LED helper ────────────────────────────────────────────────────
-
-    def _set_status_led(self, name: str, state: bool):
-        """Set a status LED via GPIO controller if available on the router."""
-        try:
-            gpio = getattr(self.router, "gpio", None)
-            if gpio and hasattr(gpio, "set_status_led"):
-                gpio.set_status_led(name, state)
-        except Exception:
-            pass
+                print(f"[Voice] Bluetooth check failed: {e}")
+            time.sleep(20)

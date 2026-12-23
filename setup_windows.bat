@@ -10,10 +10,7 @@ call venv\Scripts\activate.bat
 
 echo [2/4] Installing Python packages...
 pip install --upgrade pip
-pip install flask flask-socketio eventlet ollama requests pillow python-dotenv
-pip install opencv-python numpy pydantic aiofiles
-REM Note: vosk and pyaudio require manual install on Windows
-REM Download PyAudio wheel from: https://www.lfd.uci.edu/~gohlke/pythonlibs/
+pip install -r requirements.txt
 
 echo [3/4] Setting up config...
 if not exist .env copy .env.example .env

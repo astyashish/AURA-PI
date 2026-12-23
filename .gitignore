@@ -10,3 +10,6 @@ venv/
 .venv/
 *.log
 captured_images/
+models/whisper/
+.bt_device_mac
+*.json.tmp

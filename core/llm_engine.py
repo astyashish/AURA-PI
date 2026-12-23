@@ -2,8 +2,16 @@
 
 import json
 import requests
-from typing import Generator, Optional
+from datetime import datetime
+from typing import Generator
 
+
+class LLMError(RuntimeError):
+    """The local model could not answer. The message is safe to show and speak."""
+
+
+# How long Ollama keeps the model in memory between questions
+KEEP_ALIVE = "2h"
 
 BASE_PROMPT = """You are AURA, a witty but precise local AI assistant running on a Raspberry Pi.
 You can control smart-home devices, analyze camera images, and answer questions.
@@ -87,53 +95,71 @@ class LLMEngine:
         self._device_context = "\n".join(lines)
 
     def _system_prompt(self):
-        return BASE_PROMPT + ("\n" + self._device_context if self._device_context else "")
+        now = datetime.now().strftime("%A, %d %B %Y, %I:%M %p")
+        return f"{BASE_PROMPT}\nCurrent date and time: {now}\n{self._device_context}"
 
     # ── chat ──────────────────────────────────────────────────
-    def chat(self, user_message: str, model: str = None, stream: bool = False):
-        model = model or self.default_model
-        self.conversation_history.append({"role": "user", "content": user_message})
-        if len(self.conversation_history) > self.max_history:
-            self.conversation_history = self.conversation_history[-self.max_history:]
+    def _pick_model(self):
+        """The configured model, or any installed one if it was never pulled."""
+        installed = self.list_models()
+        if not installed or self.default_model in installed:
+            return self.default_model
+        for name in (self.fast_model, *installed):
+            if name in installed:
+                print(f"[LLM] '{self.default_model}' is not installed — using '{name}'")
+                self.default_model = name
+                return name
 
+    def warm_up(self):
+        """Load the model into memory so the first question is not slow."""
+        try:
+            requests.post(f"{self.host}/api/generate", timeout=300,
+                          json={"model": self._pick_model(), "keep_alive": KEEP_ALIVE})
+        except requests.RequestException:
+            pass
+
+    def stream(self, user_message: str) -> Generator:
+        """Yield the reply token by token. Raises LLMError."""
+        history = self.conversation_history
         payload = {
-            "model": model,
-            "messages": [{"role": "system", "content": self._system_prompt()}] + self.conversation_history,
-            "stream": stream,
+            "model": self._pick_model(),
+            "messages": [{"role": "system", "content": self._system_prompt()}, *history,
+                         {"role": "user", "content": user_message}],
+            "stream": True,
+            "think": False,
+            "keep_alive": KEEP_ALIVE,
             "options": {"temperature": 0.2, "num_predict": 300},
         }
-        try:
-            if stream:
-                return self._stream_chat(payload)
-            r = requests.post(f"{self.host}/api/chat", json=payload, timeout=120)
-            r.raise_for_status()
-            content = r.json()["message"]["content"]
-            self.conversation_history.append({"role": "assistant", "content": content})
-            return content
-        except requests.exceptions.ConnectionError:
-            return "ERROR: Cannot connect to Ollama. Start it with `ollama serve`."
-        except Exception as e:
-            return f"ERROR: {e}"
-
-    def _stream_chat(self, payload) -> Generator:
         full = ""
         try:
-            with requests.post(f"{self.host}/api/chat", json=payload, stream=True, timeout=120) as r:
+            with requests.post(f"{self.host}/api/chat", json=payload, stream=True,
+                               timeout=(5, 180)) as r:
+                if r.status_code != 200:
+                    raise LLMError(f"The language model returned an error: {r.text[:150]}")
                 for line in r.iter_lines():
                     if not line:
                         continue
                     data = json.loads(line)
-                    if "message" in data:
-                        tok = data["message"].get("content", "")
+                    if data.get("error"):
+                        raise LLMError(f"The language model returned an error: {data['error'][:150]}")
+                    tok = data.get("message", {}).get("content", "")
+                    if tok:
                         full += tok
                         yield tok
                     if data.get("done"):
                         break
-        except Exception as e:
-            yield f"\nERROR: {e}"
+        except requests.exceptions.ConnectionError:
+            raise LLMError("I can't reach the local language model. Please start Ollama.") from None
+        except requests.exceptions.Timeout:
+            raise LLMError("The language model took too long to answer.") from None
         finally:
             if full:
-                self.conversation_history.append({"role": "assistant", "content": full})
+                history += [{"role": "user", "content": user_message},
+                            {"role": "assistant", "content": full}]
+                del history[:-self.max_history]
+
+    def chat(self, user_message: str) -> str:
+        return "".join(self.stream(user_message))
 
     # ── vision ────────────────────────────────────────────────
     def analyze_image(self, image_base64: str, prompt: str = "Describe what you see.") -> str:

@@ -15,12 +15,10 @@ let state = {
   streamMsg: null,
   streamText: "",
   livePreview: null,
-  voiceMode: false,
-  recognition: null,
-  voiceActive: false,
-  voicePaused: false,    // paused while we wait for LLM / TTS
-  selectedVoice: null,
-  currentUtterance: null,
+  voice: {},             // last voice_status from the server
+  voiceState: "idle",    // idle | listening | transcribing | thinking | speaking
+  liveMsg: null,         // chat bubble showing what is being said
+  liveLine: null,        // same, in the voice tab
 };
 
 // ─── TAB SWITCHING ──────────────────────────────────────
@@ -48,7 +46,6 @@ socket.on("thinking", (d) => {
   $("thinkingBar").classList.toggle("active", d.state);
   $("auraRing").classList.toggle("thinking", d.state);
   $("footerStatus").textContent = d.state ? "PROCESSING..." : "STANDING BY";
-  if (state.voiceMode) setVoiceOrb(d.state ? "thinking" : (state.voiceActive ? "listening" : "standby"));
 });
 
 socket.on("token", (d) => {
@@ -91,12 +88,9 @@ socket.on("response_complete", (d) => {
   state.streamText = "";
   scrollChat();
 
-  // TTS
-  if (text && $("speakToggle") && $("speakToggle").checked) {
-    speak(text, () => { if (state.voiceMode && state.voiceActive) resumeVoice(); });
-  } else if (state.voiceMode && state.voiceActive) {
-    resumeVoice();
-  }
+  if (text && state.voiceState !== "idle") appendTranscript("vt-aura", "AURA: " + text);
+  // The Pi speaks through the earbuds; the browser only steps in if it can't
+  if (!serverSpeaks() && $("speakToggle").checked) browserSpeak(d.spoken);
 });
 
 socket.on("devices_update", (byRoom) => {
@@ -115,8 +109,8 @@ socket.on("log", (d) => log(d.text));
 // ─── CHAT INPUT ──────────────────────────────────────────
 $("sendBtn").addEventListener("click", sendChat);
 $("chatInput").addEventListener("keydown", e => { if (e.key === "Enter") sendChat(); });
-$("dictBtn").addEventListener("click", toggleDictation);
-$$(".qc-btn").forEach(b => b.addEventListener("click", () => {
+$("dictBtn").addEventListener("click", () => micButton(false));
+$$("[data-cmd]").forEach(b => b.addEventListener("click", () => {
   $("chatInput").value = b.dataset.cmd; sendChat();
 }));
 $("clearBtn").addEventListener("click", clearHistory);
@@ -126,7 +120,7 @@ function sendChat() {
   const text = input.value.trim();
   if (!text) return;
   createMessage("YOU", text, "user-msg");
-  socket.emit("chat_message", { message: text });
+  socket.emit("chat_message", { message: text, speak: $("speakToggle").checked });
   input.value = "";
 }
 
@@ -150,184 +144,135 @@ function createMessage(label, text, cls) {
 }
 function scrollChat() { const c = $("chatMessages"); c.scrollTop = c.scrollHeight; }
 
-// ─── DICTATION (one-shot speech-to-text in chat input) ─
-function toggleDictation() {
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SR) { alert("Browser doesn't support speech recognition. Use Chrome/Edge."); return; }
-  const btn = $("dictBtn");
-  if (btn.classList.contains("active")) { state.recognition && state.recognition.stop(); return; }
-  const rec = new SR();
-  rec.lang = "en-US"; rec.continuous = false; rec.interimResults = true;
-  rec.onstart = () => { btn.classList.add("active"); log("🎤 listening...", "action"); };
-  rec.onresult = (e) => {
-    let txt = "";
-    for (let i = 0; i < e.results.length; i++) txt += e.results[i][0].transcript;
-    $("chatInput").value = txt;
-  };
-  rec.onend = () => { btn.classList.remove("active"); state.recognition = null;
-    if ($("chatInput").value.trim()) sendChat();
-  };
-  rec.onerror = (e) => { btn.classList.remove("active"); log("mic error: " + e.error, "error");
-    if (e.error === "not-allowed") alert("Microphone permission denied. Click the camera/lock icon in the address bar and allow microphone access.");
-  };
-  state.recognition = rec;
-  rec.start();
+// ─── VOICE ──────────────────────────────────────────────
+// The microphone and speech recognition run on the Pi (offline, using the earbuds).
+// The browser only sends button presses and shows what the Pi reports.
+const VOICE_LABEL = {
+  idle: "Ready", listening: "🎤 Listening… speak now", transcribing: "Understanding…",
+  thinking: "Thinking…", speaking: "🔊 Speaking…",
+};
+
+function serverSpeaks() { return state.voice.tts && state.voice.tts !== "none"; }
+
+function micButton(continuous) {
+  if (state.voiceState === "listening") { socket.emit("voice_finish"); return; }
+  if (state.voiceState === "transcribing" || state.voiceState === "thinking") return;
+  setMicStatus("Opening microphone…", "live");
+  socket.emit("voice_start", { continuous, speak: $("speakToggle").checked });
 }
 
-// ─── VOICE CONVERSATION MODE ────────────────────────────
-$("voiceStartBtn").addEventListener("click", startVoiceMode);
-$("voiceStopBtn").addEventListener("click", stopVoiceMode);
+$("voiceStartBtn").addEventListener("click", () => micButton($("continuousToggle").checked));
+$("voiceStopBtn").addEventListener("click", () => socket.emit("voice_cancel"));
+$("micCancelBtn").addEventListener("click", () => socket.emit("voice_cancel"));
+$("micSelect").addEventListener("change", e => socket.emit("voice_settings", { mic: e.target.value }));
+$("micSelect").addEventListener("mousedown", () => socket.emit("voice_refresh"));
+$("wakeToggle").addEventListener("change", e => socket.emit("voice_settings", { wake_enabled: e.target.checked }));
+
+function setMicStatus(text, cls = "") {
+  $("micStatus").textContent = text;
+  $("micStatus").className = "mic-status " + cls;
+}
+
+function applyVoiceState(s) {
+  state.voiceState = s;
+  const busy = s !== "idle";
+  $("dictBtn").classList.toggle("active", s === "listening");
+  $("auraRing").classList.toggle("speaking", s === "speaking");
+  $("ttsStatus").classList.toggle("online", s === "speaking");
+  $("micCancelBtn").hidden = !busy;
+  $("voiceStartBtn").disabled = busy;
+  $("voiceStopBtn").disabled = !busy;
+  if (s !== "listening") $("micMeter").style.width = "0";
+  setVoiceOrb(busy ? s : "standby");
+  if (busy) setMicStatus(VOICE_LABEL[s], "live");
+  else {
+    dropLive();
+    const v = state.voice;
+    if (v.error) setMicStatus("⚠ " + v.error, "error");
+    else setMicStatus(v.active_mic ? "Ready · " + v.active_mic : "No microphone found",
+                      v.active_mic ? "" : "error");
+  }
+}
 
 function setVoiceOrb(mode) {
   const orb = $("voiceOrb");
   orb.classList.remove("listening", "thinking", "speaking");
   $("voiceState").textContent = mode.toUpperCase();
-  if (mode === "listening") orb.classList.add("listening");
-  else if (mode === "thinking") orb.classList.add("thinking");
-  else if (mode === "speaking") orb.classList.add("speaking");
+  if (mode === "transcribing") mode = "thinking";
+  if (mode !== "standby") orb.classList.add(mode);
 }
 
-function startVoiceMode() {
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SR) { alert("Voice mode requires Chrome or Edge."); return; }
-  state.voiceMode = true;
-  state.voiceActive = true;
-  $("voiceStartBtn").disabled = true;
-  $("voiceStopBtn").disabled = false;
-  appendTranscript("vt-placeholder", "Listening... start talking.");
-  startRecognition();
+function dropLive() {
+  if (state.liveMsg) state.liveMsg.remove();
+  if (state.liveLine) state.liveLine.remove();
+  state.liveMsg = state.liveLine = null;
 }
 
-function startRecognition() {
-  if (!state.voiceActive) return;
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  const rec = new SR();
-  rec.lang = "en-US";
-  rec.continuous = $("continuousToggle").checked;
-  rec.interimResults = true;
-  let finalText = "";
-  let partialNode = null;
-
-  rec.onstart = () => { setVoiceOrb("listening"); };
-  rec.onresult = (e) => {
-    let interim = ""; finalText = "";
-    for (let i = 0; i < e.results.length; i++) {
-      const r = e.results[i];
-      if (r.isFinal) finalText += r[0].transcript;
-      else interim += r[0].transcript;
+socket.on("voice_status", (v) => {
+  state.voice = v;
+  const sel = $("micSelect");
+  // rebuild only when it changed, so an open dropdown is not disturbed
+  const key = JSON.stringify([v.mics, v.mic]);
+  if (sel.dataset.key !== key) {
+    sel.dataset.key = key;
+    sel.innerHTML = "";
+    [{ id: "auto", label: "Automatic (earbuds first)" }, ...v.mics].forEach(m => {
+      const o = document.createElement("option");
+      o.value = m.id; o.textContent = m.label;
+      sel.appendChild(o);
+    });
+    if (![...sel.options].some(o => o.value === v.mic)) {
+      const o = document.createElement("option");
+      o.value = v.mic; o.textContent = "(not connected)";
+      sel.appendChild(o);
     }
-    if (!partialNode) partialNode = appendTranscript("vt-partial", "");
-    partialNode.textContent = "🎤 " + (finalText + interim);
+    sel.value = v.mic;
+  }
+  $("wakeToggle").checked = v.wake_enabled;
+  $("wakeLabel").textContent = `Wake word "${v.wake_word}"`;
+  applyVoiceState(v.state);
+});
 
-    if (finalText && rec.continuous) {
-      finalText = finalText.trim();
-      processVoiceTurn(finalText);
-      partialNode = null;
-    }
-  };
-  rec.onerror = (e) => {
-    log("voice error: " + e.error, "error");
-    if (e.error === "not-allowed" || e.error === "service-not-allowed") {
-      alert("Microphone permission denied. Allow mic in your browser (lock icon → Site settings → Microphone → Allow), then reload.");
-      stopVoiceMode();
-    } else if (e.error === "network") {
-      // Chrome's built-in STT needs Google servers
-      appendTranscript("vt-aura", "⚠ Voice recognition needs internet (Chrome uses Google's servers). Try the CHAT tab with keyboard input, or type in the chat box and hit Enter.");
-      stopVoiceMode();
-    } else if (e.error === "no-speech") {
-      // just restart silently
-      if (state.voiceActive && !state.voicePaused) setTimeout(() => startRecognition(), 300);
-    }
-  };
-  rec.onend = () => {
-    // if non-continuous and we have something final, send it
-    if (!rec.continuous && finalText.trim()) {
-      processVoiceTurn(finalText.trim());
-    } else if (state.voiceActive && !state.voicePaused) {
-      // auto-restart
-      setTimeout(() => startRecognition(), 200);
-    }
-  };
-  state.recognition = rec;
-  try { rec.start(); } catch (err) { log("rec start failed: " + err.message, "error"); }
-}
+socket.on("voice_state", (d) => applyVoiceState(d.state));
+socket.on("voice_level", (d) => { $("micMeter").style.width = Math.round(d.level * 100) + "%"; });
 
-function processVoiceTurn(text) {
-  if (!text) return;
-  state.voicePaused = true;
-  try { state.recognition && state.recognition.stop(); } catch (e) {}
-  appendTranscript("vt-user", "YOU: " + text);
-  createMessage("YOU", "🎤 " + text, "user-msg");
-  setVoiceOrb("thinking");
-  // send via socket to use the streaming pipeline + actions
-  socket.emit("chat_message", { message: text });
-}
+socket.on("voice_partial", (d) => {
+  if (!state.liveMsg) state.liveMsg = createMessage("YOU", "", "user-msg");
+  if (!state.liveLine) state.liveLine = appendTranscript("vt-partial", "");
+  state.liveMsg.querySelector(".msg-text").textContent = "🎤 " + d.text + "…";
+  state.liveLine.textContent = "🎤 " + d.text;
+  scrollChat();
+});
 
-function resumeVoice() {
-  if (!state.voiceActive) return;
-  state.voicePaused = false;
-  setTimeout(() => startRecognition(), 250);
-}
+socket.on("voice_final", (d) => {
+  dropLive();
+  createMessage("YOU", "🎤 " + d.text, "user-msg");
+  appendTranscript("vt-user", "YOU: " + d.text);
+});
 
-function stopVoiceMode() {
-  state.voiceMode = false;
-  state.voiceActive = false;
-  state.voicePaused = false;
-  try { state.recognition && state.recognition.stop(); } catch (e) {}
-  window.speechSynthesis.cancel();
-  $("voiceStartBtn").disabled = false;
-  $("voiceStopBtn").disabled = true;
-  setVoiceOrb("standby");
-}
+socket.on("voice_nothing", () => log("I didn't hear anything", "error"));
+socket.on("voice_error", (d) => {
+  state.voice.error = d.message;
+  setMicStatus("⚠ " + d.message, "error");
+  log(d.message, "error");
+});
 
 function appendTranscript(cls, txt) {
   const c = $("voiceTranscript");
-  // clear placeholder on first real msg
   const ph = c.querySelector(".vt-placeholder");
-  if (ph && cls !== "vt-placeholder") ph.remove();
-  const span = document.createElement("div");
-  span.className = cls;
-  span.textContent = txt;
-  c.appendChild(span);
+  if (ph) ph.remove();
+  const line = document.createElement("div");
+  line.className = cls;
+  line.textContent = txt;
+  c.appendChild(line);
   c.scrollTop = c.scrollHeight;
-  return span;
+  return line;
 }
 
-// ─── BROWSER TTS ───────────────────────────────────────
-function loadVoices() {
-  const voices = window.speechSynthesis.getVoices();
-  const sel = $("voiceSelect");
-  sel.innerHTML = "";
-  voices.forEach(v => {
-    const o = document.createElement("option");
-    o.value = v.name;
-    o.textContent = `${v.name} (${v.lang})`;
-    sel.appendChild(o);
-  });
-  // prefer an english male / "David" / "Daniel" voice for Aura
-  const pref = voices.find(v => /david|daniel|google.*uk.*male/i.test(v.name) && /en/i.test(v.lang))
-            || voices.find(v => /en/i.test(v.lang));
-  if (pref) { sel.value = pref.name; state.selectedVoice = pref; }
-}
-window.speechSynthesis.onvoiceschanged = loadVoices;
-$("voiceSelect").addEventListener("change", e => {
-  state.selectedVoice = window.speechSynthesis.getVoices().find(v => v.name === e.target.value);
-});
-
-function speak(text, done) {
-  if (!text) { done && done(); return; }
+function browserSpeak(text) {
+  if (!text || !window.speechSynthesis) return;
   window.speechSynthesis.cancel();
-  const u = new SpeechSynthesisUtterance(text);
-  if (state.selectedVoice) u.voice = state.selectedVoice;
-  u.rate = 1.05; u.pitch = 1.0; u.volume = 1.0;
-  u.onstart = () => { setVoiceOrb("speaking"); $("auraRing").classList.add("speaking"); $("ttsStatus").classList.add("online"); };
-  u.onend = () => { $("auraRing").classList.remove("speaking"); $("ttsStatus").classList.remove("online");
-    if (state.voiceMode && state.voiceActive) setVoiceOrb("listening");
-    done && done();
-  };
-  u.onerror = () => done && done();
-  state.currentUtterance = u;
-  window.speechSynthesis.speak(u);
+  window.speechSynthesis.speak(new SpeechSynthesisUtterance(text));
 }
 
 // ─── DEVICES TAB ───────────────────────────────────────
@@ -447,8 +392,8 @@ $("nrSave").addEventListener("click", async () => {
   else alert("Error: " + data.error);
 });
 
-$("allOnBtn").addEventListener("click", () => socket.emit("chat_message", { message: "turn on all lights" }));
-$("allOffBtn").addEventListener("click", () => socket.emit("chat_message", { message: "turn off all lights" }));
+$("allOnBtn").addEventListener("click", () => socket.emit("chat_message", { message: "turn on everything" }));
+$("allOffBtn").addEventListener("click", () => socket.emit("chat_message", { message: "turn off everything" }));
 
 function populateRoomSelects() {
   const sel = $("ndRoom");
@@ -477,7 +422,6 @@ $("capBtn").addEventListener("click", async () => {
     });
     const ad = await ar.json();
     $("camResultBody").textContent = ad.description || ("Error: " + (ad.error || "unknown"));
-    if (state.voiceMode || $("speakToggle")?.checked) speak(ad.description);
   } else {
     $("camResultBody").textContent = "Camera unavailable: " + (d.error || "unknown");
   }
@@ -584,7 +528,5 @@ function log(text, type = "") {
 // init
 window.addEventListener("load", () => {
   log("dashboard online");
-  loadVoices();
-  setTimeout(loadVoices, 500);
   refreshStatus();
 });

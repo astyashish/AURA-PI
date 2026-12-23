@@ -1,94 +1,70 @@
-# AURA-PI — Quick Start on Raspberry Pi
+# AURA-PI
 
-## 100% Offline — No Internet Needed After Setup
+A voice assistant that runs entirely on a Raspberry Pi: talk through Bluetooth earbuds,
+control GPIO devices, ask questions. No internet needed after setup.
 
----
-
-## First Time: Full Setup (needs internet once)
-
-```bash
-cd /home/ashish/AURA-PI
-chmod +x setup.sh scripts/*.sh
-bash setup.sh
+```
+earbud mic → PipeWire → Vosk (live text) → long pause → Whisper (final text)
+           → clear command?  yes → GPIO     no → local LLM (Ollama) → GPIO if asked
+           → Piper / espeak-ng → earbuds
 ```
 
-Then pair earbuds:
-```bash
-bash scripts/setup_bluetooth.sh
-```
-
----
-
-## Every Day: Start AURA
+## Setup (internet needed once)
 
 ```bash
-cd /home/ashish/AURA-PI
-bash start.sh
+bash setup.sh                      # packages, audio, models, start at boot
+bash scripts/setup_bluetooth.sh    # pair the earbuds and test their mic
+bash start.sh                      # or: sudo systemctl start aura-pi
 ```
 
-Open browser: **http://localhost:5000**
+Open `http://localhost:5000` on the Pi, or `http://<pi-ip>:5000` from another device.
+Already installed an older version? Run `bash scripts/fix_all.sh`, then pair again.
 
----
+## Talking to AURA
 
-## If Voice Not Working
+- **Mic button** (chat): press, speak, pause. After 2 seconds of silence AURA answers.
+  Press again to send immediately, or *Cancel* to discard.
+- **Voice tab**: a continuous conversation until you say "goodbye" or press Stop.
+- **Wake word**: "Aura, turn on the bedroom light". Can be switched off next to the mic.
+- **Mic menu**: choose the earbuds, a USB mic, or automatic (earbuds first).
 
-```bash
-bash scripts/fix_all.sh
-```
+The microphone is always the one connected to the **Pi**, also when the dashboard is open
+on another device.
 
-This fixes:
-- ALSA → PipeWire audio routing
-- GPIO library for Pi 5 (lgpio)
-- PyAudio, Vosk, Whisper installs
-- Vosk model download
+Examples: "turn off all lights" · "dim the desk light to 40 percent" · "turn on the bedroom" ·
+"turn off the fan and turn on the kitchen light" · "is the kitchen light on?" · "what time is it?"
 
----
+## Settings: `config/aura_config.json` → `voice`
 
-## Voice Commands
+| Setting | Meaning |
+|---|---|
+| `silence_seconds` | Length of the pause that ends a request (2.0) |
+| `listen_timeout` | Give up if nothing is said (10) |
+| `follow_up_seconds` | After an answer, how long to wait for another request (6) |
+| `whisper_model` | `base.en`, `tiny.en` (faster), or `""` for Vosk only (fastest). Download other models first |
+| `energy_floor` | Raise it if a noisy room keeps AURA listening (200) |
 
-Say **"AURA"** then:
-- "Turn on bedroom light"
-- "Turn off all lights"  
-- "Dim desk light to 50 percent"
-- "What time is it?"
-- "Tell me a joke"
-- Say **"goodbye"** to end conversation
+The language model is `models.default`.
 
----
+## If something does not work
 
-## GPIO Pin Connections
+| Problem | Do this |
+|---|---|
+| Anything | `venv/bin/python scripts/diagnose.py` |
+| Is the mic working? | `venv/bin/python scripts/test_mic.py` (stop AURA first) |
+| Earbuds connect but have no mic | `bash scripts/setup_audio.sh`, then reconnect them |
+| Earbuds do not connect | Disconnect them from your phone, run `setup_bluetooth.sh` again |
+| Logs | `journalctl -u aura-pi -f` |
 
-| BCM Pin | Connect To | Device |
-|---------|-----------|--------|
-| 17 | LED + resistor | Living Room Light |
-| 4 | LED + resistor | Living Room Lamp |
-| 27 | LED + resistor | Bedroom Light |
-| 18 | LED + resistor | Night Light |
-| 5 | LED + resistor | Desk Light |
-| 19 | LED + resistor | Kitchen Light |
-| 6 | Relay IN | Ceiling Fan |
-| 13 | Relay IN | Bedroom Fan |
-| 22 | Blue LED | Status: Thinking |
-| 23 | Green LED | Status: Speaking |
-| 24 | Red LED | Status: Camera |
-| GND | GND | Common Ground |
+Bluetooth can only use the microphone in "headset" mode, so music-quality stereo is not
+available while AURA is listening. Switch the wake word off to use the mic only on demand.
 
-Use **330Ω resistor** with each LED.
+## GPIO (BCM numbers)
 
----
+17 living room light · 4 living room lamp · 27 bedroom light · 18 night light · 5 desk light ·
+19 kitchen light · 6 ceiling fan · 13 bedroom fan · 22/23/24 status LEDs (thinking, speaking, camera).
+Use a 330 Ω resistor per LED and a common ground.
 
-## Files Changed (This Session)
+## Development
 
-| File | Fix |
-|------|-----|
-| `core/voice_input.py` | ALSA errors suppressed, mic probe before enable |
-| `core/voice_output.py` | BT sink auto-detect, paplay/aplay/pw-play fallback |
-| `core/conversation_agent.py` | Crash-safe loop, status LEDs, silence timeout |
-| `core/llm_engine.py` | Unchanged |
-| `hardware/gpio_controller.py` | Pi 5 lgpio support |
-| `hardware/lgpio_wrapper.py` | NEW: Pi 5 GPIO backend |
-| `main.py` | Auto-restart voice, BT/GPIO status on boot |
-| `start.sh` | PipeWire + BT + Ollama startup order |
-| `scripts/fix_all.sh` | NEW: One-shot fix for all issues |
-| `scripts/setup_bluetooth.sh` | Full BT pairing with auto-reconnect |
-| `setup.sh` | Pi 5 GPIO, PipeWire, systemd service |
+`pip install -r requirements.txt pytest`, then `pytest`. On a PC the GPIO is simulated.

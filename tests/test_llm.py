@@ -1,27 +1,52 @@
-import sys
-sys.path.insert(0, ".")
-from core.llm_engine import LLMEngine
+import json
 
-def test_llm_connection():
-    llm = LLMEngine()
-    assert llm.is_available() or True, "Ollama offline — test skipped"
-    print("LLM test passed")
+import pytest
 
-def test_command_parsing():
-    from core.command_router import CommandRouter
-    from hardware.gpio_controller import GPIOController
-    gpio = GPIOController()
-    router = CommandRouter(gpio)
+from core.assistant import Assistant
+from core.command_router import CommandRouter
+from core.llm_engine import LLMEngine, LLMError
 
-    test_response = """SPOKEN: Turning on the living room light now, sir.
-ACTION: {"action": "gpio_control", "device": "living room", "state": true}"""
 
-    result = router.parse_and_execute(test_response)
-    assert "Turning on" in result["spoken"]
-    assert len(result["actions_taken"]) > 0
-    print(f"Command routing test passed: {result['actions_taken']}")
+def test_offline_llm_gives_a_speakable_error():
+    llm = LLMEngine(host="http://127.0.0.1:9")
+    with pytest.raises(LLMError, match="start Ollama"):
+        llm.chat("hello")
+    assert llm.conversation_history == []
 
-if __name__ == "__main__":
-    test_llm_connection()
-    test_command_parsing()
-    print("All tests passed!")
+
+class FakeLLM:
+    def __init__(self, reply):
+        self.reply, self.asked = reply, []
+
+    def update_device_context(self, _):
+        pass
+
+    def stream(self, text):
+        self.asked.append(text)
+        yield from self.reply
+
+
+def test_llm_action_block_is_executed(gpio):
+    reply = 'SPOKEN: Cosy it is.\nACTION: ' + json.dumps(
+        {"action": "set_intensity", "device": "bedroom light", "intensity": 20})
+    r = Assistant(FakeLLM(reply), CommandRouter(gpio), gpio).handle("make it cosy where I sleep")
+    assert r["spoken"] == "Cosy it is."
+    assert gpio.devices["bedroom_light"]["intensity"] == 20
+
+
+def test_llm_talk_about_devices_changes_nothing(gpio):
+    llm = FakeLLM("You can turn on the ceiling fan to cool down.")
+    r = Assistant(llm, CommandRouter(gpio), gpio).handle("how do I cool down?")
+    assert r["actions"] == [] and not gpio.devices["ceiling_fan"]["state"]
+
+
+def test_failed_action_is_not_confirmed(gpio):
+    r = CommandRouter(gpio).parse_and_execute(
+        'SPOKEN: Heater on!\nACTION: {"action":"gpio_control","device":"zzz","state":true}')
+    assert "couldn't" in r["spoken"]
+
+
+def test_clear_commands_do_not_need_the_llm(gpio):
+    llm = FakeLLM("")
+    Assistant(llm, CommandRouter(gpio), gpio).handle("turn on the kitchen light")
+    assert llm.asked == [] and gpio.devices["kitchen_light"]["state"]

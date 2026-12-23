@@ -1,15 +1,20 @@
+# Template: setup.sh fills in @USER@, @UID@ and @DIR@ and installs it as aura-pi.service
 [Unit]
 Description=AURA-PI Local AI Assistant
-After=network.target ollama.service
+After=network.target bluetooth.service ollama.service user@@UID@.service
+Wants=ollama.service user@@UID@.service
 
 [Service]
 Type=simple
-User=pi
-WorkingDirectory=/home/pi/aura-pi
-ExecStart=/home/pi/aura-pi/venv/bin/python main.py
+User=@USER@
+WorkingDirectory=@DIR@
+ExecStart=@DIR@/venv/bin/python main.py
 Restart=always
 RestartSec=5
 Environment=PYTHONUNBUFFERED=1
+# Without these the service cannot reach the user's sound server (no mic, no speech)
+Environment=XDG_RUNTIME_DIR=/run/user/@UID@
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/@UID@/bus
 
 [Install]
 WantedBy=multi-user.target

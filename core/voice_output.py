@@ -1,343 +1,201 @@
 """
-Voice Output — 100% offline, local TTS.
-Engine priority: Piper → espeak-ng → espeak → pyttsx3 → silent
+Voice Output — offline text-to-speech: Piper → espeak-ng → espeak → pyttsx3.
 
-Audio routing:
-  - Detects Bluetooth sink via pactl (PulseAudio / PipeWire-pulse)
-  - Sets BT device as default sink automatically
-  - Plays via: aplay → paplay → pw-play → ffplay (first that works)
-  - All 100% local — no internet needed
+Speech is rendered to WAV and played on the earbuds when they are connected. The
+output is looked up for every sentence, because its name changes whenever the
+headset reconnects or switches between music and microphone mode.
 """
 
+import math
 import os
+import re
+import shutil
+import struct
 import subprocess
 import tempfile
 import threading
-import time
+import wave
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-
-# ── Bluetooth sink detection ─────────────────────────────────────────────────
-
-def _find_bt_sink() -> str | None:
-    """
-    Return the PulseAudio/PipeWire sink name for any connected BT device.
-    Checks both A2DP (high quality, output-only) and HFP/HSP (bidirectional).
-    A2DP is preferred for speaker output when available.
-    """
-    try:
-        r = subprocess.run(
-            ["pactl", "list", "sinks", "short"],
-            capture_output=True, text=True, timeout=3
-        )
-        lines = r.stdout.splitlines()
-        # Prefer A2DP for high-quality speaker output
-        for kw in ["a2dp", "bluez", "bluetooth", "hsp", "hfp", "headset"]:
-            for line in lines:
-                if kw in line.lower():
-                    parts = line.split("\t")
-                    if len(parts) >= 2:
-                        return parts[1].strip()
-    except Exception:
-        pass
-    return None
+from core.audio_devices import output_sink
 
 
-def _find_bt_card() -> str | None:
-    """Return the bluez PulseAudio card name."""
-    try:
-        r = subprocess.run(
-            ["pactl", "list", "cards", "short"],
-            capture_output=True, text=True, timeout=5
-        )
-        for line in r.stdout.splitlines():
-            if "bluez" in line.lower():
-                parts = line.split("\t")
-                if len(parts) >= 2:
-                    return parts[1].strip()
-    except Exception:
-        pass
-    return None
+def clean_for_speech(text):
+    """Drop markdown, links and emoji that would be read out literally."""
+    text = re.sub(r"```.*?```", " ", text, flags=re.S)
+    text = re.sub(r"https?://\S+", " ", text)
+    text = re.sub(r"[*_`#>|~]+", " ", text)
+    text = re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]", "", text)
+    text = re.sub(r"\s*\n+\s*", ". ", text.strip())
+    return re.sub(r"\s+", " ", re.sub(r"([.!?:,])\s*\.", r"\1", text)).strip()
 
 
-def _switch_bt_to_a2dp(card: str) -> bool:
-    """
-    Switch BT card to A2DP (high-quality stereo output) profile.
-    Called when we only need speaker output (not mic at same time).
-    """
-    profiles = [
-        "a2dp-sink",
-        "a2dp_sink",
-        "a2dp-sink-sbc",
-        "a2dp-sink-aac",
-        "a2dp-sink-aptx",
-        "a2dp-sink-ldac",
-    ]
-    for profile in profiles:
-        try:
-            r = subprocess.run(
-                ["pactl", "set-card-profile", card, profile],
-                capture_output=True, text=True, timeout=5
-            )
-            if r.returncode == 0:
-                print(f"[TTS] BT profile → {profile} (high-quality speaker)")
-                time.sleep(1.0)
-                return True
-        except Exception:
-            continue
-    return False
+def split_sentences(text):
+    return [s for s in re.split(r"(?<=[.!?])\s+", clean_for_speech(text))
+            if re.search(r"\w", s)]
 
-
-def _set_default_sink(sink: str) -> bool:
-    try:
-        subprocess.run(
-            ["pactl", "set-default-sink", sink],
-            timeout=3, check=True, capture_output=True
-        )
-        return True
-    except Exception:
-        return False
-
-
-def _play_wav(wav_path: str, bt_sink: str | None = None) -> bool:
-    """
-    Play a WAV file through the best available player.
-    Returns True on success.
-    """
-    env = os.environ.copy()
-    if bt_sink:
-        env["PULSE_SINK"] = bt_sink
-
-    # 1. paplay (PulseAudio native — works with PipeWire-pulse too)
-    try:
-        cmd = ["paplay"]
-        if bt_sink:
-            cmd += ["--device", bt_sink]
-        cmd.append(wav_path)
-        subprocess.run(cmd, timeout=60, check=True, capture_output=True, env=env)
-        return True
-    except Exception:
-        pass
-
-    # 2. aplay (ALSA — usually routed through PulseAudio/PipeWire)
-    try:
-        subprocess.run(["aplay", wav_path],
-                       timeout=60, check=True, capture_output=True, env=env)
-        return True
-    except Exception:
-        pass
-
-    # 3. pw-play (PipeWire native)
-    try:
-        cmd = ["pw-play"]
-        if bt_sink:
-            cmd += ["--target", bt_sink]
-        cmd.append(wav_path)
-        subprocess.run(cmd, timeout=60, check=True, capture_output=True, env=env)
-        return True
-    except Exception:
-        pass
-
-    # 4. ffplay (ffmpeg)
-    try:
-        subprocess.run(
-            ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", wav_path],
-            timeout=60, check=True, env=env
-        )
-        return True
-    except Exception:
-        pass
-
-    return False
-
-
-# ── VoiceOutput ──────────────────────────────────────────────────────────────
 
 class VoiceOutput:
-    def __init__(
-        self,
-        piper_path="/usr/local/bin/piper",
-        voice_model_path=None,
-    ):
-        self.piper_path       = piper_path
-        self.voice_model_path = (
-            voice_model_path or "models/voices/en_US-lessac-medium.onnx"
-        )
-        self.enabled   = False
-        self.engine    = None
-        self._bt_sink  = None
-        self._pyttsx3  = None
-        self._lock     = threading.Lock()
-        self._setup()
-
-    # ── Setup ────────────────────────────────────────────────────────────────
-
-    def _setup(self):
-        # 1. Piper TTS (highest quality, fully offline)
-        if (Path(self.piper_path).exists()
-                and Path(self.voice_model_path).exists()):
-            self.engine  = "piper"
-            self.enabled = True
-            print(f"[TTS] ✓ Piper TTS ready  ({self.voice_model_path})")
-        # 2. espeak-ng
-        elif self._cmd_exists("espeak-ng"):
-            self.engine  = "espeak-ng"
-            self.enabled = True
-            print("[TTS] ✓ espeak-ng ready (fallback)")
-        # 3. espeak
-        elif self._cmd_exists("espeak"):
-            self.engine  = "espeak"
-            self.enabled = True
-            print("[TTS] ✓ espeak ready (fallback)")
-        # 4. pyttsx3 (Windows / cross-platform)
+    def __init__(self, piper_path=None, voice_model="models/voices/en_US-lessac-medium.onnx"):
+        self.piper_path = piper_path or shutil.which("piper") or "/usr/local/bin/piper"
+        self.voice_model = voice_model
+        self.engine = None
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._player = None
+        self._active = 0
+        self._active_lock = threading.Lock()
+        for engine in ("piper", "espeak-ng", "espeak", "pyttsx3"):
+            if self._works(engine):
+                self.engine = engine
+                print(f"[TTS] ✓ {engine} ready")
+                break
         else:
+            print("[TTS] ⚠ No speech engine. Fix: sudo apt install espeak-ng")
+
+    @property
+    def enabled(self):
+        return self.engine is not None
+
+    @property
+    def speaking(self):
+        return self._active > 0
+
+    def _works(self, engine):
+        """Really synthesise something: an installed engine can still be broken."""
+        if engine == "piper":
+            if not (Path(self.piper_path).exists() and Path(self.voice_model).exists()):
+                return False
+        elif engine == "pyttsx3":
             try:
-                import pyttsx3
-                self._pyttsx3 = pyttsx3.init()
-                self.engine   = "pyttsx3"
-                self.enabled  = True
-                print("[TTS] ✓ pyttsx3 ready (fallback)")
-            except Exception:
-                pass
-
-        if not self.enabled:
-            print("[TTS] ⚠  No TTS engine found — silent mode")
-            print("[TTS]    Fix: sudo apt-get install espeak-ng")
-            return
-
-        # Detect + activate Bluetooth audio output
-        self._detect_bt_sink()
-
-        # Start BT sink monitor for hot-plug reconnection
-        self._start_bt_monitor()
-
-    @staticmethod
-    def _cmd_exists(cmd: str) -> bool:
+                import pyttsx3  # noqa: F401
+            except ImportError:
+                return False
+        elif not shutil.which(engine):
+            return False
         try:
-            r = subprocess.run(
-                [cmd, "--version"], capture_output=True, timeout=3
-            )
-            return r.returncode == 0
-        except Exception:
+            wav = self._synth("ready", engine)
+            Path(wav).unlink(missing_ok=True)
+            return True
+        except Exception as e:
+            print(f"[TTS] {engine} is installed but does not work: {e}")
             return False
 
-    def _detect_bt_sink(self):
-        """Detect BT audio output sink and set it as default. Also tries A2DP profile."""
-        # Try to switch to A2DP for high-quality speaker output
-        card = _find_bt_card()
-        if card:
-            current_sink = _find_bt_sink()
-            if not current_sink:
-                _switch_bt_to_a2dp(card)
-                time.sleep(1.0)
+    # ── public API ───────────────────────────────────────────────────────────
 
-        sink = _find_bt_sink()
-        if sink:
-            _set_default_sink(sink)
-            self._bt_sink = sink
-            os.environ["PULSE_SINK"] = sink
-            print(f"[TTS] ✓ Bluetooth sink → {sink}")
-        else:
-            self._bt_sink = None
-            os.environ.pop("PULSE_SINK", None)
-            print("[TTS]   No BT sink found — using default audio output")
-
-    def _start_bt_monitor(self):
-        """Start a background thread to detect BT connect/disconnect events."""
-        def _loop():
-            last_sink = self._bt_sink
-            while True:
-                try:
-                    sink = _find_bt_sink()
-                    if sink != last_sink:
-                        last_sink = sink
-                        if sink:
-                            print(f"[TTS] BT speaker connected: {sink}")
-                            _set_default_sink(sink)
-                            self._bt_sink = sink
-                            os.environ["PULSE_SINK"] = sink
-                        else:
-                            print("[TTS] BT speaker disconnected")
-                            self._bt_sink = None
-                            os.environ.pop("PULSE_SINK", None)
-                except Exception:
-                    pass
-                time.sleep(5)
-
-        t = threading.Thread(target=_loop, daemon=True, name="bt-sink-monitor")
-        t.start()
-
-    def refresh_bt(self):
-        """Call when a Bluetooth device connects/disconnects."""
-        self._detect_bt_sink()
-
-    # ── Public speak API ─────────────────────────────────────────────────────
-
-    def speak(self, text: str, blocking: bool = True, lang: str = "en"):
-        """Speak text. lang is BCP-47 code e.g. 'en', 'hi', 'fr'."""
+    def speak(self, text, blocking=True):
         if not self.enabled or not text.strip():
             return
-
-        def _do():
-            with self._lock:   # prevent overlapping speech
-                self._speak_internal(text, lang)
-
+        with self._active_lock:
+            self._active += 1
         if blocking:
-            _do()
+            self._speak(text)
         else:
-            threading.Thread(target=_do, daemon=True, name="tts-speak").start()
+            threading.Thread(target=self._speak, args=(text,), daemon=True,
+                             name="tts").start()
 
-    def _speak_internal(self, text: str, lang: str):
-        try:
-            if self.engine == "piper" and lang in ("en", "en-US", "en-GB", "en-IN"):
-                self._piper_speak(text)
-            elif self.engine in ("piper", "espeak-ng"):
-                # Use espeak-ng for non-English or when piper is primary but
-                # we're speaking a non-English language
-                self._espeak_speak(text, lang, binary="espeak-ng")
-            elif self.engine == "espeak":
-                self._espeak_speak(text, lang, binary="espeak")
-            elif self.engine == "pyttsx3" and self._pyttsx3:
-                self._pyttsx3.say(text)
-                self._pyttsx3.runAndWait()
-        except Exception as e:
-            print(f"[TTS] speak error: {e}")
+    def stop(self):
+        """Interrupt whatever is being said."""
+        if self.speaking:
+            self._stop.set()
+            player = self._player
+            if player and player.poll() is None:
+                player.terminate()
 
-    def _piper_speak(self, text: str):
-        """Generate WAV with Piper → play via best available player."""
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-            tmp = f.name
+    def chime(self):
+        """Short beep: "I'm listening"."""
+        def _do():
+            wav = self._temp()
+            try:
+                rate = 16000
+                n = int(rate * 0.12)
+                with wave.open(wav, "wb") as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(rate)
+                    w.writeframes(b"".join(
+                        struct.pack("<h", int(7000 * math.sin(2 * math.pi * 880 * i / rate)
+                                              * math.sin(math.pi * i / n)))
+                        for i in range(n)))
+                self._play(wav)
+            finally:
+                Path(wav).unlink(missing_ok=True)
+        threading.Thread(target=_do, daemon=True, name="chime").start()
+
+    # ── internals ────────────────────────────────────────────────────────────
+
+    def _speak(self, text):
         try:
-            cmd = [
-                self.piper_path,
-                "--model", self.voice_model_path,
-                "--output_file", tmp,
-            ]
-            subprocess.run(
-                cmd, input=text.encode("utf-8"),
-                timeout=30, check=True, capture_output=True
-            )
-            ok = _play_wav(tmp, self._bt_sink)
-            if not ok:
-                print("[TTS] ⚠ All audio players failed — check audio setup")
-        except subprocess.CalledProcessError as e:
-            print(f"[TTS] Piper error: {e.stderr.decode()[:200]}")
+            with self._lock:
+                self._stop.clear()
+                sentences = split_sentences(text)
+                # render the next sentence while the current one is playing
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pending = [pool.submit(self._render, s) for s in sentences]
+                    for f in pending:
+                        wav = f.result()
+                        if wav:
+                            if not self._stop.is_set():
+                                self._play(wav)
+                            Path(wav).unlink(missing_ok=True)
         except Exception as e:
-            print(f"[TTS] Piper error: {e}")
+            print(f"[TTS] Error: {e}")
         finally:
-            Path(tmp).unlink(missing_ok=True)
+            with self._active_lock:
+                self._active -= 1
 
-    def _espeak_speak(self, text: str, lang: str, binary="espeak-ng"):
-        """Speak via espeak / espeak-ng — routes through PulseAudio → BT speaker."""
-        lang_code = lang.split("-")[0] if lang else "en"
-        env = os.environ.copy()
-        if self._bt_sink:
-            env["PULSE_SINK"] = self._bt_sink
-            env["AUDIODEV"]   = f"pulse::{self._bt_sink}"
+    def _render(self, sentence):
+        if self._stop.is_set():
+            return None
         try:
-            subprocess.run(
-                [binary, "-v", lang_code, "-s", "145", "-p", "45", text],
-                timeout=60, env=env, capture_output=True
-            )
+            return self._synth(sentence, self.engine)
         except Exception as e:
-            print(f"[TTS] {binary} error: {e}")
+            print(f"[TTS] {self.engine} error: {e}")
+            return None
+
+    @staticmethod
+    def _temp():
+        fd, path = tempfile.mkstemp(suffix=".wav", prefix="aura_")
+        os.close(fd)
+        return path
+
+    def _synth(self, text, engine):
+        wav = self._temp()
+        try:
+            if engine == "piper":
+                subprocess.run([self.piper_path, "--model", self.voice_model,
+                                "--output_file", wav],
+                               input=text.encode(), check=True, capture_output=True, timeout=60)
+            elif engine == "pyttsx3":
+                import pyttsx3
+                tts = pyttsx3.init()
+                tts.save_to_file(text, wav)
+                tts.runAndWait()
+            else:
+                subprocess.run([engine, "-v", "en", "-s", "150", "-w", wav, "--", text],
+                               check=True, capture_output=True, timeout=30)
+            if Path(wav).stat().st_size <= 44:
+                raise RuntimeError("no audio produced")
+            return wav
+        except Exception:
+            Path(wav).unlink(missing_ok=True)
+            raise
+
+    def _play(self, wav):
+        if os.name == "nt":
+            import winsound
+            winsound.PlaySound(wav, winsound.SND_FILENAME)
+            return
+        sink = output_sink()
+        commands = [["paplay", *([f"--device={sink}"] if sink else []), wav],
+                    ["pw-play", wav],
+                    ["aplay", "-q", wav]]
+        for cmd in commands:
+            if not shutil.which(cmd[0]):
+                continue
+            self._player = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                            stderr=subprocess.DEVNULL)
+            if self._player.wait() == 0 or self._stop.is_set():
+                return
+        print("[TTS] ⚠ Could not play audio. Fix: bash scripts/setup_audio.sh")

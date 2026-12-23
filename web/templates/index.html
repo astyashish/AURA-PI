@@ -4,11 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>AURA — Local AI Assistant</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700;900&family=Share+Tech+Mono&display=swap" rel="stylesheet">
-<!-- Official socket.io CDN (no SES/lockdown wrapper) -->
-<script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+<!-- Everything is served locally: the dashboard must work without internet -->
+<script src="/static/vendor/socket.io.min.js"></script>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><circle cx='50' cy='50' r='45' fill='%23000d18' stroke='%2300d4ff' stroke-width='4'/><text y='.9em' x='18' font-size='58' fill='%2300d4ff'>A</text></svg>">
 <link rel="stylesheet" href="/static/css/dashboard.css">
 </head>
@@ -63,8 +60,15 @@
       </div>
       <div class="chat-input-area">
         <input type="text" id="chatInput" class="chat-input" placeholder="Type a command or question... (Enter to send)" autocomplete="off">
-        <button class="btn-mic" id="dictBtn" title="Voice dictation">🎤</button>
+        <button class="btn-mic" id="dictBtn" title="Speak (press again to send now)">🎤</button>
         <button class="btn-send" id="sendBtn">SEND ▶</button>
+      </div>
+      <div class="mic-bar">
+        <span class="mic-status" id="micStatus">Voice: connecting…</span>
+        <div class="mic-meter"><i id="micMeter"></i></div>
+        <button class="qc-btn" id="micCancelBtn" hidden>✕ Cancel</button>
+        <label class="mic-opt">Mic <select id="micSelect" class="voice-select"></select></label>
+        <label class="mic-opt"><input type="checkbox" id="wakeToggle"> <span id="wakeLabel">Wake word</span></label>
       </div>
       <div class="quick-commands">
         <span class="qc-label">QUICK</span>
@@ -91,7 +95,7 @@
         </div>
       </div>
       <div class="voice-transcript" id="voiceTranscript">
-        <span class="vt-placeholder">Press the button below and start speaking — Aura will reply and keep listening.</span>
+        <span class="vt-placeholder">Press the button below and speak into your earbuds. Aura answers after you pause.</span>
       </div>
       <div class="voice-controls">
         <button class="btn-voice-start" id="voiceStartBtn">▶  START CONVERSATION</button>
@@ -102,7 +106,6 @@
         <label class="voice-toggle">
           <input type="checkbox" id="speakToggle" checked> Speak replies
         </label>
-        <select id="voiceSelect" class="voice-select" title="TTS voice"></select>
       </div>
       <div class="voice-help">
         <div>Say: <em>"Turn on bedroom light"</em> · <em>"Dim desk light to 40 percent"</em> · <em>"What time is it"</em> · <em>"What do you see"</em></div>
