@@ -4,7 +4,7 @@ A voice assistant that runs entirely on a Raspberry Pi: talk through Bluetooth e
 control GPIO devices, ask questions. No internet needed after setup.
 
 ```
-earbud mic → PipeWire → Vosk (live text) → long pause → Whisper (final text)
+earbud mic → PipeWire → Parakeet (live text and final text) → long pause
            → clear command?  yes → GPIO     no → local LLM (Ollama) → GPIO if asked
            → Piper / espeak-ng → earbuds
 ```
@@ -41,8 +41,8 @@ Examples: "turn off all lights" · "dim the desk light to 40 percent" · "turn o
 | `silence_seconds` | Length of the pause that ends a request (2.0) |
 | `listen_timeout` | Give up if nothing is said (10) |
 | `follow_up_seconds` | After an answer, how long to wait for another request (6) |
-| `whisper_model` | `base.en`, `tiny.en` (faster), or `""` for Vosk only (fastest). Download other models first |
-| `energy_floor` | Raise it if a noisy room keeps AURA listening (200) |
+| `stt_engine` | `auto` (best one installed), `parakeet` (most accurate), `whisper` (less memory), `vosk` (basic) |
+| `whisper_model` | Model used by `whisper`: `base.en` or `tiny.en`. Download other models first |
 
 The language model is `models.default`.
 
@@ -52,6 +52,7 @@ The language model is `models.default`.
 |---|---|
 | Anything | `venv/bin/python scripts/diagnose.py` |
 | Is the mic working? | `venv/bin/python scripts/test_mic.py` (stop AURA first) |
+| Wrong words are recognised | Run the same test and listen to the playback. If it sounds clear, check that it says "Recognised by Parakeet"; if not, run `bash models/download_models.sh`. If it sounds broken, move the earbuds closer to the Pi and use 5 GHz Wi-Fi or a cable |
 | Earbuds connect but have no mic | `bash scripts/setup_audio.sh`, then reconnect them |
 | Earbuds do not connect | Disconnect them from your phone, run `setup_bluetooth.sh` again |
 | Logs | `journalctl -u aura-pi -f` |

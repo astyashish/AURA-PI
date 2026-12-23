@@ -68,3 +68,19 @@ def test_level_zero_is_off(gpio):
 def test_normalize():
     assert normalize("Set to twenty-five per cent!") == "set to 25 %"
     assert normalize("one hundred percent") == "100 %"
+
+
+@pytest.mark.parametrize("said, device, on", [
+    ("Turn on the bedroom like.", "bedroom_light", True),
+    ("turn of the feeling fan", "ceiling_fan", False),
+])
+def test_misheard_command_words(gpio, said, device, on):
+    result = CommandRouter(gpio).handle_user_text(said)
+    assert [(a["device_id"], a["state"]) for a in result["actions_taken"]] == [(device, on)]
+
+
+@pytest.mark.parametrize("said", ["I like the bedroom", "turn on the dining room light",
+                                  "what is the life of a fan"])
+def test_similar_words_do_not_switch_anything(gpio, said):
+    result = CommandRouter(gpio).handle_user_text(said)
+    assert result is None or not result["actions_taken"]

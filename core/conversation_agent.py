@@ -51,6 +51,7 @@ class VoiceAgent:
 
     def start(self):
         self._running = True
+        self.stt.on_ready = self.publish        # the speech model loads in the background
         threading.Thread(target=self._loop, daemon=True, name="voice-agent").start()
         threading.Thread(target=self._keep_bluetooth, daemon=True, name="bt-connect").start()
 
@@ -97,6 +98,7 @@ class VoiceAgent:
         mics = list_mics()
         active = choose_mic(self.mic, mics)
         return {"state": self.state, "error": self.error, "enabled": self.stt.enabled,
+                "warning": getattr(self.stt, "warning", ""),
                 "stt": self.stt.engine, "tts": self.tts.engine or "none",
                 "wake_word": self.wake.word, "wake_enabled": self.wake_enabled,
                 "mics": mics, "mic": self.mic,

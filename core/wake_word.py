@@ -41,5 +41,8 @@ class WakeWord:
         """What follows the wake word, given that it was just detected in the audio."""
         text = text or ""
         m = self._find.search(text)
+        # written as something else: "horror turn on…", or "All right, turn on…"
         rest = text[m.end():] if m else self._misheard.sub("", text, count=1)
+        if not m and rest == text:
+            rest = re.sub(r"^\W*\w+(?: \w+)?,\s+(?=\w)", "", text, count=1)
         return rest.strip(" ,.!?")

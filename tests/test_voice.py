@@ -7,7 +7,7 @@ import pytest
 
 from core import audio_devices as ad
 from core.conversation_agent import VoiceAgent
-from core.voice_input import VoiceInput
+from core.voice_input import LiveText, VoiceInput
 from core.voice_output import clean_for_speech, split_sentences
 from core.wake_word import WakeWord
 
@@ -66,6 +66,7 @@ def test_wake_word():
     assert w.after("horror turn on the light") == "turn on the light"
     assert w.after("4. Or a, Turn on the light") == "Turn on the light"
     assert w.after("hey horror") == ""
+    assert w.after("All right, turn on the light") == "turn on the light"
 
 
 def test_speech_text_cleanup():
@@ -79,20 +80,17 @@ LOUD = (np.sin(np.arange(1600) / 5) * 6000).astype(np.int16).tobytes()
 QUIET = b"\0" * 3200
 
 
-class ScriptedVosk:
-    """Recognises one more word for every loud chunk."""
+class CountingEngine:
+    """"Hears" one word per loud chunk."""
+    name, accurate = "fake", True
+
     def __init__(self):
-        self.n = 0
+        self.calls = 0
 
-    def AcceptWaveform(self, chunk):
-        self.n += chunk == LOUD
-        return False
-
-    def PartialResult(self):
-        return json.dumps({"partial": " ".join(f"w{i}" for i in range(self.n))})
-
-    def FinalResult(self):
-        return json.dumps({"text": " ".join(f"w{i}" for i in range(self.n))})
+    def transcribe(self, samples, hint=""):
+        self.calls += 1
+        loud = sum(bool(np.abs(samples[i:i + 1600]).max() > .1) for i in range(0, len(samples), 1600))
+        return " ".join(f"w{i}" for i in range(loud))
 
 
 class Tape:
@@ -112,8 +110,10 @@ class Tape:
 
 @pytest.fixture
 def stt(monkeypatch):
-    s = VoiceInput({"vosk_model": "missing", "whisper_model": "", "silence_seconds": 2, "listen_timeout": 5})
-    monkeypatch.setattr(s, "_recognizer", ScriptedVosk)
+    s = VoiceInput({"vosk_model": "missing", "stt_engine": "none", "vad_model": "missing",
+                    "silence_seconds": 2, "listen_timeout": 5})
+    s.wait_ready(5)
+    s._engine = CountingEngine()
     return s
 
 
@@ -126,12 +126,52 @@ def test_short_pause_continues_long_pause_ends(stt):
 def test_silence_times_out(stt):
     tape = Tape([])
     assert stt.listen(tape) == "" and tape.used == pytest.approx(50, abs=1)
+    assert stt._engine.calls == 0
 
 
 def test_finish_and_cancel(stt):
     tape = Tape([LOUD] * 5)
     assert stt.listen(tape, finish=lambda: tape.used >= 5) == "w0 w1 w2 w3 w4"
     assert stt.listen(Tape([LOUD] * 5), cancelled=lambda: True) == ""
+
+
+def test_live_text_is_from_the_accurate_engine_and_final_is_complete(stt):
+    class Slow(Tape):
+        def read(self):
+            time.sleep(0.005)
+            return super().read()
+    shown = []
+    assert stt.listen(Slow([LOUD] * 8), on_partial=shown.append) == " ".join(f"w{i}" for i in range(8))
+    assert shown and all("w0 w1 w2 w3 w4 w5 w6 w7".startswith(t) for t in shown)
+
+
+def test_final_text_never_misses_the_end_when_live_text_is_slow():
+    """A live pass that started before the last word must not be used as the result."""
+    release = threading.Event()
+    seen = []
+
+    def transcribe(pcm):
+        seen.append(len(pcm))
+        release.wait(2)
+        return f"{len(pcm)} bytes"
+    live = LiveText(transcribe, lambda t: None)
+    assert live.update(b"12") and not live.update(b"1234")
+    release.set()
+    assert live.final(b"123456", speech_end=5) == "6 bytes" and seen == [2, 6]
+
+
+def test_wake_word_alone_waits_for_the_command(stt):
+    texts = iter(["Aura.", "turn on the light"])
+    stt._transcribe = lambda pcm: next(texts)
+    stt._engine = None                               # no live passes, just final ones
+    tape = Tape([QUIET] * 30 + [LOUD] * 5)
+    assert stt.listen(tape, preroll=LOUD * 5, wake=WakeWord("aura")) == "turn on the light"
+
+
+def test_warns_when_only_the_basic_engine_is_there(stt):
+    assert stt.warning == ""
+    stt._engine.accurate = False
+    assert "download_models" in stt.warning
 
 
 # ── agent ────────────────────────────────────────────────────────────────────

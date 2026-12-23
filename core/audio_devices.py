@@ -198,6 +198,9 @@ class MicStream:
             if card is None:
                 raise MicError("The earbuds disconnected.")
             source = _open_bt_source(card)
+            # The sound server remembers a low or muted level from an earlier connection
+            _run(["pactl", "set-source-mute", source, "0"])
+            _run(["pactl", "set-source-volume", source, "100%"])
         if not shutil.which("parec"):
             raise MicError("parec is missing. Install: sudo apt install pulseaudio-utils")
         self._proc = subprocess.Popen(

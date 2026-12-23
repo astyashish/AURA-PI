@@ -188,7 +188,7 @@ function applyVoiceState(s) {
   else {
     dropLive();
     const v = state.voice;
-    if (v.error) setMicStatus("⚠ " + v.error, "error");
+    if (v.error || v.warning) setMicStatus("⚠ " + (v.error || v.warning), "error");
     else setMicStatus(v.active_mic ? "Ready · " + v.active_mic : "No microphone found",
                       v.active_mic ? "" : "error");
   }

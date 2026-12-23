@@ -11,5 +11,7 @@ venv/
 *.log
 captured_images/
 models/whisper/
+models/parakeet*
+mic_test.wav
 .bt_device_mac
 *.json.tmp

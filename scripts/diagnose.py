@@ -105,10 +105,14 @@ def main():
     from core.voice_input import VoiceInput
     from core.voice_output import VoiceOutput
     with open("config/aura_config.json", encoding="utf-8") as f:
-        stt = VoiceInput({**json.load(f).get("voice", {}), "whisper_model": ""})
-    check("Speech to text (Vosk)", stt.enabled, "" if stt.enabled else "run: bash models/download_models.sh")
-    check("Whisper model downloaded", any(Path("models/whisper").glob("*whisper*")),
-          "optional, more accurate")
+        stt = VoiceInput(json.load(f).get("voice", {}))
+    fix = "run: bash models/download_models.sh"
+    check("Wake word model (Vosk)", stt.enabled, "" if stt.enabled else fix)
+    stt.wait_ready(120)
+    good = stt.engine not in ("none", "loading") and not stt.warning
+    check("Accurate speech to text", good, stt.engine if good else f"{stt.engine} — {fix}")
+    check("Speech detector", Path(stt.vad_path).is_file(),
+          "" if Path(stt.vad_path).is_file() else fix)
     tts = VoiceOutput()
     check("Text to speech", tts.enabled, tts.engine or "run: sudo apt install espeak-ng")
 

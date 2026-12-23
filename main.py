@@ -2,7 +2,7 @@
 AURA-PI — Main Entry Point
 100% local / offline on Raspberry Pi.
   - GPIO via lgpio (Pi 5) or RPi.GPIO (Pi 4)
-  - STT via Vosk (live) + Whisper (final text)
+  - STT via Parakeet or Whisper, wake word via Vosk
   - TTS via Piper → espeak-ng → espeak
   - LLM via Ollama (local)
   - BT earbuds auto-routed via PipeWire/PulseAudio

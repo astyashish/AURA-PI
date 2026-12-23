@@ -14,10 +14,36 @@ if [ ! -d "models/$VOSK" ]; then
     rm -f "models/$VOSK.zip"
 fi
 
-echo "Accurate transcription (Whisper base.en, 140 MB)..."
+SHERPA=https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models
+if [ ! -s models/silero_vad.onnx ]; then
+    echo "Speech detector (0.6 MB)..."
+    wget -q "$SHERPA/silero_vad.onnx" -O models/silero_vad.onnx \
+        || { rm -f models/silero_vad.onnx; echo "  ✗ Speech detector download failed"; FAILED=1; }
+fi
+
+# The accurate one. Boards with little memory keep Whisper: the language model needs the rest.
+RAM_MB=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 8000)
+PARAKEET=sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8
+if [ "$RAM_MB" -lt 3500 ]; then
+    echo "Less than 4 GB of memory: using Whisper for speech recognition"
+elif [ ! -s models/parakeet/encoder.int8.onnx ]; then
+    echo "Accurate speech recognition (Parakeet, 480 MB, continues if interrupted)..."
+    TMP=models/parakeet.part; TGZ=models/parakeet.tar.bz2
+    if ! wget -c -q --show-progress --timeout=30 --tries=20 "$SHERPA/$PARAKEET.tar.bz2" -O "$TGZ"; then
+        echo "  ✗ Parakeet download failed — run this script again to continue it"; FAILED=1
+    elif rm -rf "$TMP" && mkdir -p "$TMP" && tar -xjf "$TGZ" -C "$TMP" --strip-components=1 \
+            && rm -rf models/parakeet "$TMP/test_wavs" && mv "$TMP" models/parakeet; then
+        rm -f "$TGZ"
+    else
+        rm -rf "$TMP" "$TGZ"
+        echo "  ✗ Parakeet could not be unpacked — run this script again"; FAILED=1
+    fi
+fi
+
+echo "Lighter speech recognition (Whisper base.en, 140 MB)..."
 "$PY" -c "from faster_whisper import WhisperModel
 WhisperModel('base.en', device='cpu', compute_type='int8', download_root='models/whisper')" \
-    2>/dev/null || { echo "  ✗ Whisper not available — AURA will use Vosk only"; FAILED=1; }
+    2>/tmp/aura-whisper.log || { echo "  ✗ Whisper not available:"; tail -n 2 /tmp/aura-whisper.log; FAILED=1; }
 
 VOICE=en_US-lessac-medium.onnx
 BASE=https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium

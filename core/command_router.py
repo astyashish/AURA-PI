@@ -60,6 +60,22 @@ def normalize(text):
     return " ".join(str(w) for w in out)
 
 
+# What speech recognition writes for our command words, mostly with an accent or a noisy
+# mic. Only applied to sentences that start like a command: "I like the bedroom" is safe.
+_SOUNDS_LIKE = {"like": "light", "life": "light", "lite": "light", "line": "light",
+                "lied": "light", "likes": "lights", "lines": "lights", "lies": "lights",
+                "feeling": "ceiling", "sealing": "ceiling", "van": "fan"}
+_COMMAND = re.compile(r"^(?:(?:please|can|could|will|would|you|hey|aura) )*"
+                      r"(?:turn|switch|dim|brighten|set|toggle) ")
+
+
+def _repair(t):
+    if not _COMMAND.match(t):
+        return t
+    t = re.sub(r"\b(turn|switch) of\b", r"\1 off", t)
+    return " ".join(_SOUNDS_LIKE.get(w, w) for w in t.split())
+
+
 def _truthy(v):
     return v.strip().lower() in ("true", "on", "1", "yes") if isinstance(v, str) else bool(v)
 
@@ -116,6 +132,8 @@ class CommandRouter:
         for clause in re.split(r"[,.;!?]+\s*|\band\b|\bthen\b", text.lower()):
             t = normalize(clause)
             devices, rooms, rest = self._find_targets(t)
+            if any(w in _SOUNDS_LIKE or w == "of" for w in rest.split()):
+                devices, rooms, rest = self._find_targets(_repair(t))
             words = rest.split()
 
             types = [_TYPES[w] for w in words if w in _TYPES]

@@ -10,5 +10,6 @@ python-dotenv==1.0.1
 requests==2.32.3
 numpy>=1.26.4
 faster-whisper>=1.0.0
+sherpa-onnx>=1.12.0
 # On the Pi the GPIO libraries (python3-lgpio, python3-rpi-lgpio) come from apt, see setup.sh.
 # Audio capture and playback use PipeWire's parec/paplay, no Python package needed.

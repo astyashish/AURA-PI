@@ -120,7 +120,7 @@ Production ya network use se pehle authentication, HTTPS/reverse proxy, allowlis
 Architecture offline-first hai:
 
 - Ollama localhost `http://localhost:11434` par call hota hai.
-- Vosk + Whisper speech-to-text aur Piper text-to-speech Pi par local chalte hain; browser sirf UI hai aur koi CDN use nahi karta.
+- Parakeet (ya Whisper) speech-to-text, Vosk wake word aur Piper text-to-speech Pi par local chalte hain; browser sirf UI hai aur koi CDN use nahi karta.
 - GPIO non-Pi environment mein mock implementation use karta hai.
 - Camera aur vision processing local code path se hoti hai.
 
